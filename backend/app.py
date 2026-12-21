@@ -5,9 +5,10 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -39,18 +40,65 @@ from .ingestor import (
     probe_media,
 )
 from .renderer import render_tiktok_clip
-from .source_finder import discover_campaign_sources, join_campaign_with_token
+from .source_finder import discover_campaign_sources, join_campaign_with_token, resolve_reference_link
 from .transcriber import transcribe_source_video
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+QUICK_CLIP_ID = "quick-clip"
 
 app = FastAPI(title="Content Rewards TikTok Clipping & ROI Studio")
 _detail_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _sources_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 DETAIL_CACHE_TTL = 180.0
 SOURCES_CACHE_TTL = 300.0
+
+
+def _quick_clip_detail() -> dict[str, Any]:
+    return {
+        "id": QUICK_CLIP_ID,
+        "name": "Quick Clip — Shared Reference Video",
+        "brand": "Shared Reference",
+        "brand_verified": False,
+        "url": "https://contentrewards.com",
+        "cr_url": "https://contentrewards.com",
+        "description": (
+            "Standalone zero-wall clipping workspace for any shared Google Drive folder/file, "
+            "Google Doc brief, Dropbox link, TikTok video, VOD, or direct MP4 URL."
+        ),
+        "platforms": ["tiktok"],
+        "status": "active",
+        "budget_total_usd": 1000.0,
+        "budget_remaining_usd": 1000.0,
+        "creator_count": 0,
+        "approved_submission_count": 0,
+        "total_views": 0,
+        "content_types": ["Short-form Clipping"],
+        "creator_types": ["All Creators"],
+        "payout_breakdown": [
+            {
+                "platform": "tiktok",
+                "rate_per_1k_usd": 1.0,
+                "is_geo_capped": False,
+                "min_views_to_qualify": 0,
+                "min_payout_usd": 0.0,
+                "max_payout_usd": None,
+                "max_paid_views": None,
+                "payout_type": "cpm",
+            }
+        ],
+        "payout_timing": "Quick Clip mode — verify specific payout rules on your joined Content Rewards campaign.",
+        "reference_materials": [],
+        "top_clips": [],
+        "brief_counts": {"references": 0, "contentRules": 0, "creatorRequirements": 0},
+        "roi_summary": {
+            "roi_score": 80,
+            "acceptance_score": 80,
+            "acceptance_tier": "Open",
+        },
+        "has_cr_token": False,
+    }
 
 
 @app.on_event("startup")
@@ -60,6 +108,8 @@ def _startup() -> None:
 
 
 async def _get_detail_cached(campaign_id: str, force: bool = False) -> dict[str, Any]:
+    if campaign_id == QUICK_CLIP_ID:
+        return _quick_clip_detail()
     now = time.time()
     if not force and campaign_id in _detail_cache:
         ts, data = _detail_cache[campaign_id]
@@ -75,6 +125,16 @@ def _extract_campaign_uuid(raw: str) -> str:
     if not m:
         raise HTTPException(status_code=400, detail="Invalid Content Rewards campaign ID or URL.")
     return m.group(0).lower()
+
+
+def _normalize_campaign_id(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if not val or val.lower() == QUICK_CLIP_ID:
+        return QUICK_CLIP_ID
+    m = UUID_RE.search(val)
+    if m:
+        return m.group(0).lower()
+    raise HTTPException(status_code=400, detail="Invalid Content Rewards campaign ID or URL.")
 
 
 class NotePayload(BaseModel):
@@ -103,6 +163,15 @@ class DriveDownloadPayload(BaseModel):
     campaign_id: str
     file_id_or_url: str
     display_name: str = ""
+
+
+class ResolveLinkPayload(BaseModel):
+    campaign_id: str | None = None
+    url_or_text: str
+    auto_download: bool = True
+    auto_clip: bool = False
+    captions_enabled: bool = True
+    polish_transform: bool = True
 
 
 class TranscribePayload(BaseModel):
@@ -271,8 +340,18 @@ async def get_campaign_discovered_sources(
     q: str = Query(default=""),
     refresh: bool = Query(default=False),
 ) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(campaign_id)
+    cid = _normalize_campaign_id(campaign_id)
     query_clean = q.strip()
+    if cid == QUICK_CLIP_ID and not query_clean:
+        return {
+            "query_used": "",
+            "locked_references_count": 0,
+            "locked_rules_count": 0,
+            "has_cr_token": False,
+            "has_official_assets": False,
+            "cloud_importable_count": 0,
+            "candidates": [],
+        }
     now = time.time()
     if not refresh and not query_clean and cid in _sources_cache:
         ts, cached = _sources_cache[cid]
@@ -320,7 +399,7 @@ async def join_and_unlock_campaign(campaign_id: str) -> dict[str, Any]:
 
 @app.get("/api/campaigns/{campaign_ref:path}")
 async def get_campaign_detail(campaign_ref: str, refresh: bool = Query(default=False)) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(campaign_ref)
+    cid = _normalize_campaign_id(campaign_ref)
     try:
         detail = await _get_detail_cached(cid, force=refresh)
     except ValueError as exc:
@@ -341,7 +420,7 @@ async def get_campaign_detail(campaign_ref: str, refresh: bool = Query(default=F
 
 @app.post("/api/campaigns/{campaign_id}/note")
 async def save_campaign_note(campaign_id: str, payload: NotePayload) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(campaign_id)
+    cid = _normalize_campaign_id(campaign_id)
     note = upsert_campaign_note(cid, custom_brief=payload.custom_brief, bookmarked=payload.bookmarked)
     _sources_cache.pop(cid, None)
     try:
@@ -354,7 +433,7 @@ async def save_campaign_note(campaign_id: str, payload: NotePayload) -> dict[str
 
 @app.post("/api/sources/demo")
 async def create_demo_source(payload: DemoSourcePayload) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(payload.campaign_id)
+    cid = _normalize_campaign_id(payload.campaign_id)
     try:
         src = await asyncio.to_thread(generate_demo_source, cid, payload.campaign_title, payload.brand)
         return {"source": src}
@@ -367,7 +446,7 @@ async def upload_source(
     campaign_id: str = Form(...),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(campaign_id)
+    cid = _normalize_campaign_id(campaign_id)
     try:
         src = await asyncio.to_thread(ingest_upload, file.file, file.filename or "upload.mp4", cid)
         return {"source": src}
@@ -377,7 +456,7 @@ async def upload_source(
 
 @app.post("/api/sources/url")
 async def import_video_url(payload: UrlSourcePayload) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(payload.campaign_id)
+    cid = _normalize_campaign_id(payload.campaign_id)
     try:
         src = await asyncio.to_thread(
             ingest_video_url,
@@ -401,7 +480,7 @@ async def gdrive_list(payload: DriveListPayload) -> dict[str, Any]:
 
 @app.post("/api/sources/gdrive/download")
 async def gdrive_download(payload: DriveDownloadPayload) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(payload.campaign_id)
+    cid = _normalize_campaign_id(payload.campaign_id)
     try:
         src = await asyncio.to_thread(
             download_gdrive_file,
@@ -446,7 +525,7 @@ async def transcribe_source(source_id: str, payload: TranscribePayload | None = 
 
 @app.post("/api/renders")
 async def create_render(payload: RenderPayload) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(payload.campaign_id)
+    cid = _normalize_campaign_id(payload.campaign_id)
     src = get_source(payload.source_id)
     if not src:
         raise HTTPException(status_code=404, detail="Source video not found.")
@@ -512,6 +591,8 @@ async def create_render(payload: RenderPayload) -> dict[str, Any]:
 
 
 def _build_campaign_default_hook(detail: dict[str, Any]) -> str:
+    if detail.get("id") == QUICK_CLIP_ID:
+        return "WAIT FOR THIS MOMENT"
     clean_subj = _clean_campaign_subject(str(detail.get("brand") or ""), str(detail.get("name") or ""))
     if not clean_subj:
         return "WATCH THIS MOMENT"
@@ -521,17 +602,131 @@ def _build_campaign_default_hook(detail: dict[str, Any]) -> str:
     return hook[:42].rsplit(" ", 1)[0].strip() or hook[:42]
 
 
+async def _run_auto_clip_for_source(
+    cid: str,
+    src: dict[str, Any],
+    detail: dict[str, Any],
+    parsed_rules: dict[str, Any],
+    framing_override: str | None = None,
+    captions_enabled: bool = True,
+    hook_text_override: str | None = None,
+    watermark_text_override: str | None = None,
+    polish_transform: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    dur_bounds = parsed_rules.get("duration_bounds_sec") or {"min": 8, "max": 58}
+    min_dur = int(dur_bounds.get("min", 8))
+    max_dur = int(dur_bounds.get("max", 58))
+
+    default_hook = _build_campaign_default_hook(detail)
+    if not src.get("transcript") or not src.get("moments"):
+        try:
+            transcript, moments = await asyncio.to_thread(
+                transcribe_source_video,
+                src["filepath"],
+                float(src["duration_sec"]),
+                min_dur,
+                max_dur,
+                default_hook,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Auto-transcription failed: {exc}") from exc
+        src = update_source_transcription(src["id"], transcript, moments)  # type: ignore[assignment]
+
+    moments = src.get("moments") or []
+    best = moments[0] if moments else None
+    src_dur = max(1.0, float(src.get("duration_sec") or 10.0))
+
+    if best:
+        clip_start = float(best.get("start_sec") or 0.0)
+        clip_end = float(best.get("end_sec") or min(src_dur, float(max_dur)))
+    else:
+        clip_start, clip_end = 0.0, min(src_dur, float(max_dur))
+
+    clip_start = max(0.0, clip_start)
+    clip_end = min(src_dur, clip_end)
+    if clip_end <= clip_start:
+        clip_start, clip_end = 0.0, min(src_dur, float(max_dur))
+    if (clip_end - clip_start) < float(min_dur) and src_dur >= float(min_dur):
+        if clip_start + float(min_dur) <= src_dur:
+            clip_end = round(clip_start + float(min_dur), 2)
+        else:
+            clip_start = 0.0
+            clip_end = round(min(src_dur, float(max_dur)), 2)
+
+    src_w = int(src.get("width") or 0)
+    src_h = int(src.get("height") or 0)
+    framing = framing_override or ("crop" if (src_h > src_w > 0) else "blur_stack")
+
+    hook_text = (
+        hook_text_override
+        if hook_text_override is not None
+        else str((best or {}).get("hook_suggestion") or default_hook)
+    ).strip() or default_hook
+    clean_subj = "" if cid == QUICK_CLIP_ID else _clean_campaign_subject(str(detail.get("brand") or ""), str(detail.get("name") or ""))
+    rec_mentions = parsed_rules.get("recommended_mentions") or []
+    default_wm = clean_subj[:26].strip() or (str(rec_mentions[0]) if rec_mentions else "")
+    watermark_text = (watermark_text_override if watermark_text_override is not None else default_wm).strip()
+
+    words = (src.get("transcript") or {}).get("words") or []
+    excerpt_words = [
+        w["word"]
+        for w in words
+        if float(w.get("end", 0)) >= clip_start and float(w.get("start", 0)) <= clip_end
+    ]
+    excerpt = " ".join(excerpt_words).strip() or str((best or {}).get("transcript_excerpt") or "").strip()
+
+    try:
+        render_out = await asyncio.to_thread(
+            render_tiktok_clip,
+            src["filepath"],
+            src,
+            words,
+            clip_start,
+            clip_end,
+            framing,
+            captions_enabled,
+            hook_text,
+            watermark_text,
+            polish_transform,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"1-click video rendering failed: {exc}") from exc
+
+    compliance = build_compliance_pack(
+        detail=detail,
+        parsed_rules=parsed_rules,
+        render_probe=render_out["probe"],
+        hook_text=hook_text,
+        captions_enabled=captions_enabled,
+        chosen_caption="",
+        excerpt=excerpt,
+    )
+
+    saved = insert_render(
+        render_id=render_out["render_id"],
+        campaign_id=cid,
+        source_id=src["id"],
+        filepath=render_out["filepath"],
+        url_path=render_out["url_path"],
+        start_sec=clip_start,
+        end_sec=clip_end,
+        duration_sec=render_out["probe"]["duration_sec"],
+        framing=framing,
+        hook_text=hook_text,
+        watermark_text=watermark_text,
+        caption_text=compliance["active_caption"],
+        compliance=compliance,
+    )
+    return src, saved
+
+
 @app.post("/api/auto-clip")
 async def auto_clip(payload: AutoClipPayload) -> dict[str, Any]:
-    cid = _extract_campaign_uuid(payload.campaign_id)
+    cid = _normalize_campaign_id(payload.campaign_id)
     await asyncio.to_thread(cleanup_old_media)
     detail = await _get_detail_cached(cid)
     note = get_campaign_note(cid)
     parsed_rules = parse_campaign_requirements(detail, custom_brief=note["custom_brief"])
-
-    dur_bounds = parsed_rules.get("duration_bounds_sec") or {"min": 8, "max": 58}
-    min_dur = int(dur_bounds.get("min", 8))
-    max_dur = int(dur_bounds.get("max", 58))
 
     if payload.source_id:
         src = get_source(payload.source_id)
@@ -564,107 +759,111 @@ async def auto_clip(payload: AutoClipPayload) -> dict[str, Any]:
             detail="Provide source_id, url, or gdrive_file_id for 1-click auto-clipping.",
         )
 
-    default_hook = _build_campaign_default_hook(detail)
-    if not src.get("transcript") or not src.get("moments"):
-        try:
-            transcript, moments = await asyncio.to_thread(
-                transcribe_source_video,
-                src["filepath"],
-                float(src["duration_sec"]),
-                min_dur,
-                max_dur,
-                default_hook,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Auto-transcription failed: {exc}") from exc
-        src = update_source_transcription(src["id"], transcript, moments)
-
-    moments = src.get("moments") or []
-    best = moments[0] if moments else None
-    src_dur = max(1.0, float(src.get("duration_sec") or 10.0))
-
-    if best:
-        clip_start = float(best.get("start_sec") or 0.0)
-        clip_end = float(best.get("end_sec") or min(src_dur, float(max_dur)))
-    else:
-        clip_start, clip_end = 0.0, min(src_dur, float(max_dur))
-
-    clip_start = max(0.0, clip_start)
-    clip_end = min(src_dur, clip_end)
-    if clip_end <= clip_start:
-        clip_start, clip_end = 0.0, min(src_dur, float(max_dur))
-    if (clip_end - clip_start) < float(min_dur) and src_dur >= float(min_dur):
-        if clip_start + float(min_dur) <= src_dur:
-            clip_end = round(clip_start + float(min_dur), 2)
-        else:
-            clip_start = 0.0
-            clip_end = round(min(src_dur, float(max_dur)), 2)
-
-    src_w = int(src.get("width") or 0)
-    src_h = int(src.get("height") or 0)
-    framing = payload.framing or ("crop" if (src_h > src_w > 0) else "blur_stack")
-
-    hook_text = (
-        payload.hook_text
-        if payload.hook_text is not None
-        else str((best or {}).get("hook_suggestion") or default_hook)
-    ).strip() or default_hook
-    clean_subj = _clean_campaign_subject(str(detail.get("brand") or ""), str(detail.get("name") or ""))
-    rec_mentions = parsed_rules.get("recommended_mentions") or []
-    default_wm = clean_subj[:26].strip() or (str(rec_mentions[0]) if rec_mentions else "")
-    watermark_text = (payload.watermark_text if payload.watermark_text is not None else default_wm).strip()
-
-    words = (src.get("transcript") or {}).get("words") or []
-    excerpt_words = [
-        w["word"]
-        for w in words
-        if float(w.get("end", 0)) >= clip_start and float(w.get("start", 0)) <= clip_end
-    ]
-    excerpt = " ".join(excerpt_words).strip() or str((best or {}).get("transcript_excerpt") or "").strip()
-
-    try:
-        render_out = await asyncio.to_thread(
-            render_tiktok_clip,
-            src["filepath"],
-            src,
-            words,
-            clip_start,
-            clip_end,
-            framing,
-            payload.captions_enabled,
-            hook_text,
-            watermark_text,
-            payload.polish_transform,
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"1-click video rendering failed: {exc}") from exc
-
-    compliance = build_compliance_pack(
+    src, saved = await _run_auto_clip_for_source(
+        cid=cid,
+        src=src,
         detail=detail,
         parsed_rules=parsed_rules,
-        render_probe=render_out["probe"],
-        hook_text=hook_text,
+        framing_override=payload.framing,
         captions_enabled=payload.captions_enabled,
-        chosen_caption="",
-        excerpt=excerpt,
-    )
-
-    saved = insert_render(
-        render_id=render_out["render_id"],
-        campaign_id=cid,
-        source_id=src["id"],
-        filepath=render_out["filepath"],
-        url_path=render_out["url_path"],
-        start_sec=clip_start,
-        end_sec=clip_end,
-        duration_sec=render_out["probe"]["duration_sec"],
-        framing=framing,
-        hook_text=hook_text,
-        watermark_text=watermark_text,
-        caption_text=compliance["active_caption"],
-        compliance=compliance,
+        hook_text_override=payload.hook_text,
+        watermark_text_override=payload.watermark_text,
+        polish_transform=payload.polish_transform,
     )
     return {"source": src, "render": saved}
+
+
+@app.post("/api/sources/resolve-link")
+async def resolve_link(payload: ResolveLinkPayload) -> dict[str, Any]:
+    cid = _normalize_campaign_id(payload.campaign_id)
+    await asyncio.to_thread(cleanup_old_media)
+
+    try:
+        res = await resolve_reference_link(
+            payload.url_or_text,
+            cid,
+            auto_download=(payload.auto_download or payload.auto_clip),
+        )
+    except MediaIngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    detail = await _get_detail_cached(cid)
+    note = get_campaign_note(cid)
+    updated_brief = str(note.get("custom_brief") or "").strip()
+
+    if cid != QUICK_CLIP_ID:
+        additions: list[str] = []
+        for u in res.get("extracted_urls") or []:
+            if u and u not in updated_brief:
+                additions.append(u)
+        doc_text = str(res.get("extracted_brief_text") or "").strip()
+        if doc_text:
+            snippet = doc_text[:2500]
+            if snippet[:100] not in updated_brief:
+                additions.append(snippet)
+        if additions:
+            sep = "\n\n" if updated_brief else ""
+            updated_brief = f"{updated_brief}{sep}" + "\n".join(additions)
+            note = upsert_campaign_note(cid, custom_brief=updated_brief)
+            _sources_cache.pop(cid, None)
+
+    parsed_rules = parse_campaign_requirements(detail, custom_brief=_merge_brief_text(detail, note))
+    src = res.get("source")
+    candidates = res.get("candidates") or []
+    rendered: dict[str, Any] | None = None
+    mode = str(res.get("mode") or "collection")
+    message = str(res.get("message") or "")
+
+    if payload.auto_clip:
+        if not src:
+            cloud_cands = [c for c in candidates if c.get("can_cloud_import")]
+            if cloud_cands:
+                top = cloud_cands[0]
+                try:
+                    if top.get("source_kind") == "gdrive_file" and top.get("gdrive_file_id"):
+                        src = await asyncio.to_thread(
+                            download_gdrive_file,
+                            str(top["gdrive_file_id"]),
+                            cid,
+                            str(top.get("title") or ""),
+                        )
+                    else:
+                        sl = top.get("recommended_slice") or {}
+                        src = await asyncio.to_thread(
+                            ingest_video_url,
+                            str(top["url"]),
+                            cid,
+                            sl.get("start_sec"),
+                            sl.get("end_sec"),
+                        )
+                    mode = "imported"
+                except MediaIngestError as exc:
+                    message = str(exc)
+
+        if src:
+            src, rendered = await _run_auto_clip_for_source(
+                cid=cid,
+                src=src,
+                detail=detail,
+                parsed_rules=parsed_rules,
+                captions_enabled=payload.captions_enabled,
+                polish_transform=payload.polish_transform,
+            )
+            extra = f" Also listed {len(candidates) - 1} more video(s) below." if len(candidates) > 1 else ""
+            message = f"Fetched '{src['filename']}' and rendered your 9:16 TikTok clip!{extra}"
+
+    return {
+        "campaign_id": cid,
+        "mode": mode,
+        "title": res.get("title") or "Shared Reference Materials",
+        "message": message,
+        "source": src,
+        "render": rendered,
+        "candidates": candidates,
+        "requirements": parsed_rules,
+        "custom_brief": note.get("custom_brief") or "",
+        "warnings": res.get("warnings") or [],
+    }
 
 
 @app.post("/api/renders/{render_id}/audit-caption")
@@ -700,6 +899,23 @@ def download_render_mp4(render_id: str) -> FileResponse:
         media_type="video/mp4",
         filename=f"tiktok_{ren['id']}.mp4",
     )
+
+
+@app.get("/share")
+def pwa_share_target(
+    url: str = Query(default=""),
+    text: str = Query(default=""),
+    title: str = Query(default=""),
+) -> RedirectResponse:
+    params: dict[str, str] = {}
+    if url.strip():
+        params["shared_url"] = url.strip()
+    if text.strip():
+        params["shared_text"] = text.strip()
+    if title.strip():
+        params["shared_title"] = title.strip()
+    target = f"/?{urlencode(params)}" if params else "/"
+    return RedirectResponse(url=target, status_code=302)
 
 
 @app.get("/healthz")

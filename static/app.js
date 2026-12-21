@@ -10,6 +10,8 @@
     bookmarked: false,
     deferredInstallPrompt: null,
     mobileStudioTab: "clip",
+    resolvedCandidates: [],
+    lastDiscoveredPayload: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -331,12 +333,13 @@
     btn.classList.toggle("btn-primary", state.bookmarked);
   }
 
-  async function openCampaignStudio(campaignRef) {
+  async function openCampaignStudio(campaignRef, opts = {}) {
     const ref = (campaignRef || "").trim();
-    if (!ref) return;
+    if (!ref) return false;
     $("btn-load-direct").disabled = true;
     try {
       const data = await apiJson(`/api/campaigns/${encodeURIComponent(ref)}`);
+      const prevId = state.currentCampaignId;
       state.currentCampaignId = data.detail.id;
       state.currentDetail = data.detail;
       state.currentRequirements = data.requirements;
@@ -344,6 +347,15 @@
       state.activeSource = state.sources[0] || null;
       state.activeRender = (data.renders && data.renders[0]) || null;
       state.bookmarked = Boolean(data.note && data.note.bookmarked);
+      if (prevId !== data.detail.id) {
+        state.resolvedCandidates = [];
+        state.lastDiscoveredPayload = null;
+      }
+      if (data.detail.id && data.detail.id !== "quick-clip") {
+        try {
+          localStorage.setItem("cr_last_campaign_id", data.detail.id);
+        } catch (_) {}
+      }
 
       renderStudioContract(data.detail, data.note, data.requirements);
       renderSourcesPanel();
@@ -357,9 +369,15 @@
       $("input-discover-query").value = "";
       setMobileStudioTab("clip");
       switchView("studio");
-      loadDiscoveredSources("");
+      if (opts.skipDiscover || data.detail.id === "quick-clip") {
+        renderDiscoveredSources({ candidates: [] });
+      } else {
+        loadDiscoveredSources("");
+      }
+      return true;
     } catch (err) {
       showStatus("discover-error", `Failed to open campaign: ${err.message}`, "error");
+      return false;
     } finally {
       $("btn-load-direct").disabled = false;
     }
@@ -480,9 +498,9 @@
       const crUrl = state.currentDetail?.cr_url || "https://contentrewards.com";
       lockGateHtml = `
         <div class="rule-row">
-          <div class="rule-label">Private Rules &amp; Assets Gate</div>
+          <div class="rule-label">Joined Campaign Reference Materials</div>
           <div class="chips-wrap" style="align-items:center;">
-            <span class="badge badge-warn" style="white-space:normal;">${lockedRules} requirement(s) &amp; ${lockedRefs} reference(s) locked until you Join Campaign on Content Rewards</span>
+            <span class="badge badge-ok" style="white-space:normal;">Joined on Content Rewards? Paste or share the ${lockedRefs > 0 ? `${lockedRefs} reference link(s)` : "reference materials link"} in the <strong>1-Click Clip</strong> tab &mdash; videos fetch automatically (no login or token needed).</span>
             <a href="${esc(crUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm">Open on Content Rewards &nearr;</a>
           </div>
         </div>
@@ -735,10 +753,13 @@
           const sizeMb = it.size ? `${(it.size / 1048576).toFixed(1)} MB` : "";
           const actionBtn = it.is_folder
             ? `<button type="button" class="btn btn-sm" data-open-folder="${esc(it.id)}">Open Folder</button>`
-            : `<button type="button" class="btn btn-primary btn-sm" data-dl-file="${esc(it.id)}" data-dl-name="${esc(it.name)}">Import</button>`;
+            : `<div class="gdrive-item-actions">
+                ${it.is_video ? `<button type="button" class="btn btn-primary btn-sm" data-autoclip-file="${esc(it.id)}" data-dl-name="${esc(it.name)}">&#9889; 1-Click Clip</button>` : ""}
+                <button type="button" class="btn ${it.is_video ? "" : "btn-primary"} btn-sm" data-dl-file="${esc(it.id)}" data-dl-name="${esc(it.name)}">Import</button>
+              </div>`;
           return `
             <div class="gdrive-item">
-              <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+              <div style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0;">
                 <strong>${it.is_folder ? "[DIR]" : it.is_video ? "[VID]" : "[FILE]"}</strong>
                 ${esc(it.name)} <span class="mono" style="color:var(--text-muted); font-size:11px;">${sizeMb}</span>
               </div>
@@ -751,10 +772,22 @@
       listEl.querySelectorAll("[data-open-folder]").forEach((b) => {
         b.addEventListener("click", () => browseGdrive(b.dataset.openFolder));
       });
+      listEl.querySelectorAll("[data-autoclip-file]").forEach((b) => {
+        b.addEventListener("click", () =>
+          runOneClickClip(
+            {
+              gdrive_file_id: b.dataset.autoclipFile,
+              display_name: b.dataset.dlName,
+              title: b.dataset.dlName,
+            },
+            b
+          )
+        );
+      });
       listEl.querySelectorAll("[data-dl-file]").forEach((b) => {
         b.addEventListener("click", () => downloadDriveFile(b.dataset.dlFile, b.dataset.dlName));
       });
-      showStatus("source-status-msg", `Found ${items.length} Drive item(s). Click Import on a video.`, "ok");
+      showStatus("source-status-msg", `Found ${items.length} Drive item(s). Tap '\u26A1 1-Click Clip' or 'Import' on a video.`, "ok");
     } catch (err) {
       showStatus("source-status-msg", err.message, "error");
     } finally {
@@ -1103,23 +1136,160 @@
     }
   }
 
+  async function openDirectInput(raw) {
+    const text = (raw || "").trim();
+    if (!text) return;
+    const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    if (uuidRe.test(text) && (/contentrewards\.com/i.test(text) || !/https?:\/\//i.test(text))) {
+      await openCampaignStudio(text);
+      return;
+    }
+    const looksLikeLinkOrId = /https?:\/\//i.test(text) || /^[a-zA-Z0-9_-]{15,}$/.test(text);
+    if (looksLikeLinkOrId) {
+      let lastCid = "";
+      try {
+        lastCid = localStorage.getItem("cr_last_campaign_id") || "";
+      } catch (_) {}
+      const targetCid = state.currentCampaignId || lastCid || "quick-clip";
+      await openCampaignStudio(targetCid, { skipDiscover: true });
+      if ($("input-quick-ref-link")) $("input-quick-ref-link").value = text;
+      await resolveReferenceLink(text, false);
+      return;
+    }
+    await openCampaignStudio(text);
+  }
+
+  async function resolveReferenceLink(rawInput, autoClip = false) {
+    const text = (rawInput || "").trim();
+    if (!text) {
+      showStatus("source-status-msg", "Paste a Google Drive folder/file, Google Doc, Dropbox, TikTok, or video link first.", "info");
+      return;
+    }
+    const fetchBtn = $("btn-fetch-ref-link");
+    const clipBtn = $("btn-autoclip-ref-link");
+    const pasteBtn = $("btn-paste-ref-link");
+    const prevFetch = fetchBtn ? fetchBtn.textContent : "";
+    const prevClip = clipBtn ? clipBtn.textContent : "";
+    if (fetchBtn) fetchBtn.disabled = true;
+    if (clipBtn) clipBtn.disabled = true;
+    if (pasteBtn) pasteBtn.disabled = true;
+    if (autoClip && clipBtn) clipBtn.textContent = "Fetching & Clipping...";
+    else if (fetchBtn) fetchBtn.textContent = "Fetching...";
+
+    const busyMsg = autoClip
+      ? "Fetching reference link, importing video, transcribing audio, and rendering 9:16 TikTok clip..."
+      : "Scanning reference link and loading video(s)...";
+    showStatus("source-status-msg", busyMsg, "info");
+    if (autoClip) showStatus("render-status-msg", busyMsg, "info");
+
+    try {
+      const data = await apiJson("/api/sources/resolve-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          campaign_id: state.currentCampaignId || "quick-clip",
+          url_or_text: text,
+          auto_download: true,
+          auto_clip: Boolean(autoClip),
+          captions_enabled: Boolean($("chk-captions")?.checked ?? true),
+          polish_transform: Boolean($("chk-polish")?.checked ?? true),
+        }),
+      });
+
+      if (data.requirements) {
+        state.currentRequirements = data.requirements;
+        renderParsedRules(data.requirements);
+      }
+      if (data.custom_brief && $("textarea-custom-brief")) {
+        $("textarea-custom-brief").value = data.custom_brief;
+      }
+
+      if (Array.isArray(data.candidates) && data.candidates.length) {
+        state.resolvedCandidates = _mergeCandidates(data.candidates, state.resolvedCandidates);
+        activateSourceTab("auto");
+        renderDiscoveredSources(state.lastDiscoveredPayload);
+      }
+
+      if (data.source) {
+        const idxExisting = state.sources.findIndex((s) => s.id === data.source.id);
+        if (idxExisting >= 0) {
+          state.sources[idxExisting] = data.source;
+        } else {
+          state.sources.unshift(data.source);
+        }
+        state.activeSource = data.source;
+        renderSourcesPanel();
+      }
+
+      if (data.render) {
+        $("input-start-sec").value = data.render.start_sec;
+        $("input-end-sec").value = data.render.end_sec;
+        if (data.render.framing) $("select-framing").value = data.render.framing;
+        if (data.render.hook_text) $("input-hook-text").value = data.render.hook_text;
+        if (data.render.watermark_text) $("input-watermark").value = data.render.watermark_text;
+        updateClipDurationReadout();
+
+        state.activeRender = data.render;
+        renderOutputPanel(data.render);
+        setMobileStudioTab("export");
+        $("render-output-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+        showStatus("render-status-msg", data.message || "Reference video fetched and 9:16 clip rendered!", "ok");
+      }
+
+      const kind = data.source || data.render || (data.candidates || []).some((c) => c.can_cloud_import) ? "ok" : "info";
+      showStatus("source-status-msg", data.message || "Reference link processed.", kind);
+    } catch (err) {
+      showStatus("source-status-msg", err.message, "error");
+      if (autoClip) showStatus("render-status-msg", err.message, "error");
+    } finally {
+      if (fetchBtn) {
+        fetchBtn.disabled = false;
+        fetchBtn.textContent = prevFetch || "Get Video(s)";
+      }
+      if (clipBtn) {
+        clipBtn.disabled = false;
+        clipBtn.textContent = prevClip || "\u26A1 Get & 1-Click Clip";
+      }
+      if (pasteBtn) pasteBtn.disabled = false;
+    }
+  }
+
+  function _mergeCandidates(primary, secondary) {
+    const out = [];
+    const seen = new Set();
+    for (const item of [...(primary || []), ...(secondary || [])]) {
+      if (!item) continue;
+      const key = String(item.gdrive_file_id || item.url || "").trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  }
+
   function renderDiscoveredSources(payload) {
+    if (payload) {
+      state.lastDiscoveredPayload = payload;
+    } else {
+      payload = state.lastDiscoveredPayload || {};
+    }
     const bannerText = $("auto-sources-banner-text");
     const unlockBtn = $("btn-unlock-official");
     const lockedRefs = Number(payload.locked_references_count || 0);
     const hasToken = Boolean(payload.has_cr_token);
     const hasOfficial = Boolean(payload.has_official_assets);
-    const candidates = payload.candidates || [];
-    const cloudCount = Number(
-      payload.cloud_importable_count ?? candidates.filter((c) => Boolean(c.can_cloud_import)).length
-    );
+    const candidates = _mergeCandidates(state.resolvedCandidates, payload.candidates || []);
+    const cloudCount = candidates.filter((c) => Boolean(c.can_cloud_import)).length;
 
-    if (hasOfficial && cloudCount > 0) {
-      const lockSuffix = lockedRefs > 0 ? ` (${lockedRefs} private ref(s) locked behind Join)` : "";
+    if (state.resolvedCandidates.length && cloudCount > 0) {
+      bannerText.textContent = `${cloudCount} video source(s) ready (shared reference links shown first). Tap '\u26A1 1-Click Clip' to auto-render immediately.`;
+      unlockBtn.classList.add("hidden");
+    } else if (hasOfficial && cloudCount > 0) {
+      const lockSuffix = lockedRefs > 0 ? ` (or paste any joined Drive/Doc link above for ${lockedRefs} extra ref(s))` : "";
       bannerText.textContent = `${cloudCount} 1-click cloud-ready clip source(s) found below${lockSuffix}. Click '\u26A1 1-Click Clip' to auto-render without manual download/upload.`;
       unlockBtn.classList.add("hidden");
     } else if (cloudCount > 0) {
-      const lockSuffix = lockedRefs > 0 ? ` (${lockedRefs} official ref(s) locked on Content Rewards)` : "";
+      const lockSuffix = lockedRefs > 0 ? ` (joined? paste the reference link above to pull extra assets)` : "";
       bannerText.textContent = `${cloudCount} 1-click cloud-ready source(s) found below${lockSuffix}. Click '\u26A1 1-Click Clip' to generate a compliant 9:16 MP4 directly.`;
       if (!hasOfficial && lockedRefs > 0 && hasToken) {
         unlockBtn.classList.remove("hidden");
@@ -1133,7 +1303,10 @@
       bannerText.textContent = `${lockedRefs} official reference asset(s) are locked behind joining this campaign.`;
       unlockBtn.classList.remove("hidden");
     } else if (lockedRefs > 0) {
-      bannerText.textContent = `Content Rewards locks ${lockedRefs} official reference asset(s) behind Join Campaign. Join on Content Rewards to unlock the Google Drive link (or use creator footage below).`;
+      bannerText.textContent = `Joined on Content Rewards? Paste or share the reference materials link in the box above to auto-fetch all ${lockedRefs} asset(s) — no login or token needed.`;
+      unlockBtn.classList.add("hidden");
+    } else if (state.currentCampaignId === "quick-clip") {
+      bannerText.textContent = "Quick Clip mode — paste or share any Google Drive folder/file, Google Doc, Dropbox, TikTok, VOD, or MP4 link above.";
       unlockBtn.classList.add("hidden");
     } else {
       bannerText.textContent = "Showing creator footage matches and campaign reference clips.";
@@ -1142,13 +1315,13 @@
 
     const listEl = $("discovered-sources-list");
     if (!candidates.length) {
-      listEl.innerHTML = `<div style="font-size:12px; color:var(--text-secondary); padding:8px 2px;">No sources matched. Try refining the search query or use Google Drive / Upload MP4.</div>`;
+      listEl.innerHTML = `<div style="font-size:12px; color:var(--text-secondary); padding:8px 2px;">Paste a reference link above, refine the search query, or use Google Drive / Upload MP4.</div>`;
       return;
     }
 
     listEl.innerHTML = candidates
       .map((c, idx) => {
-        const badgeCls = ["official_asset", "official_tiktok", "official_channel"].includes(c.provenance)
+        const badgeCls = ["official_asset", "official_tiktok", "official_channel", "shared_reference"].includes(c.provenance)
           ? "badge-ok"
           : "badge-warn";
         const durStr = fmtDurationSec(c.duration_sec);
@@ -1334,10 +1507,38 @@
     searchTimer = setTimeout(() => loadCampaigns(false), 220);
   });
 
-  $("btn-load-direct").addEventListener("click", () => openCampaignStudio($("input-direct-campaign").value));
+  $("btn-load-direct").addEventListener("click", () => openDirectInput($("input-direct-campaign").value));
   $("input-direct-campaign").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") openCampaignStudio($("input-direct-campaign").value);
+    if (e.key === "Enter") openDirectInput($("input-direct-campaign").value);
   });
+
+  if ($("btn-paste-ref-link")) {
+    $("btn-paste-ref-link").addEventListener("click", async () => {
+      try {
+        const text = (await navigator.clipboard.readText()) || "";
+        if (!text.trim()) {
+          showStatus("source-status-msg", "Clipboard is empty — paste your reference link directly into the box.", "info");
+          return;
+        }
+        $("input-quick-ref-link").value = text.trim();
+        await resolveReferenceLink(text.trim(), false);
+      } catch (_) {
+        showStatus("source-status-msg", "Clipboard access blocked by browser — long-press or Ctrl+V to paste into the box.", "info");
+        $("input-quick-ref-link").focus();
+      }
+    });
+  }
+  if ($("btn-fetch-ref-link")) {
+    $("btn-fetch-ref-link").addEventListener("click", () => resolveReferenceLink($("input-quick-ref-link").value, false));
+  }
+  if ($("btn-autoclip-ref-link")) {
+    $("btn-autoclip-ref-link").addEventListener("click", () => resolveReferenceLink($("input-quick-ref-link").value, true));
+  }
+  if ($("input-quick-ref-link")) {
+    $("input-quick-ref-link").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") resolveReferenceLink($("input-quick-ref-link").value, false);
+    });
+  }
 
   $("btn-bookmark-campaign").addEventListener("click", () => {
     if (state.currentCampaignId) toggleBookmark(state.currentCampaignId);
@@ -1542,7 +1743,45 @@
     });
   }
 
+  async function handleIncomingShareParams() {
+    const params = new URLSearchParams(window.location.search);
+    const rawUrl = (params.get("shared_url") || params.get("url") || "").trim();
+    const rawText = (params.get("shared_text") || params.get("text") || "").trim();
+    const rawTitle = (params.get("shared_title") || "").trim();
+    const combined = [rawUrl, rawText].filter(Boolean).join(" ").trim();
+    if (!combined) return;
+
+    try {
+      window.history.replaceState({}, "", window.location.pathname || "/");
+    } catch (_) {}
+
+    const uuidRe = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+    const urlRe = /https?:\/\/[^\s)\]>\"']+/i;
+    const isCrCampaign = /contentrewards\.com/i.test(combined) && uuidRe.test(combined);
+    if (isCrCampaign) {
+      await openCampaignStudio(combined);
+      return;
+    }
+
+    const urlMatch = combined.match(urlRe);
+    const linkToFetch = urlMatch ? urlMatch[0] : combined;
+    let lastCid = "";
+    try {
+      lastCid = localStorage.getItem("cr_last_campaign_id") || "";
+    } catch (_) {}
+    const targetCid = state.currentCampaignId || lastCid || "quick-clip";
+    await openCampaignStudio(targetCid, { skipDiscover: true });
+    if ($("input-quick-ref-link")) {
+      $("input-quick-ref-link").value = linkToFetch;
+    }
+    if (rawTitle) {
+      showStatus("source-status-msg", `Loading shared link: ${rawTitle}...`, "info");
+    }
+    await resolveReferenceLink(linkToFetch, false);
+  }
+
   // Boot
   initPwa();
   loadCampaigns(false);
+  handleIncomingShareParams();
 })();

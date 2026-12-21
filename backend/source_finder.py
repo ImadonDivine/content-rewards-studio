@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import re
 import subprocess
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
-from .ingestor import extract_gdrive_id, list_gdrive_folder
+from .ingestor import (
+    BROWSER_UA,
+    RAW_ID_RE,
+    MediaIngestError,
+    _normalize_dropbox_url,
+    _validate_public_url,
+    download_gdrive_file,
+    extract_gdrive_id,
+    ingest_video_url,
+    list_gdrive_folder,
+)
 
 AGENCY_BRANDS = {
     "clip farm",
@@ -353,43 +364,134 @@ def _normalize_tiktok_entry(entry: dict[str, Any], handle: str) -> dict[str, Any
     }
 
 
-async def _crawl_portal_links(portal_url: str) -> list[str]:
-    host = (urlparse(portal_url).hostname or "").lower()
-    if host in SKIP_PORTAL_HOSTS:
-        return []
-    try:
-        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
-            resp = await client.get(portal_url, headers={"User-Agent": "ContentRewardsStudio/1.0"})
-            if resp.status_code != 200 or "text/html" not in (resp.headers.get("content-type") or "").lower():
-                return []
-            html = resp.text
-    except Exception:
-        return []
+GOOGLE_DOC_ID_RE = re.compile(r"docs\.google\.com/document/d/([a-zA-Z0-9_-]{10,})", re.I)
+HREF_ATTR_RE = re.compile(r'href=["\']([^"\']+)["\']', re.I)
+
+
+def _unwrap_google_redirect(url: str) -> str:
+    clean = html.unescape((url or "").strip())
+    parsed = urlparse(clean)
+    if (parsed.hostname or "").lower().endswith("google.com") and parsed.path == "/url":
+        qs = parse_qs(parsed.query)
+        target = (qs.get("q") or qs.get("url") or [""])[0]
+        if target.startswith(("http://", "https://")):
+            return unquote(target)
+    return clean
+
+
+def _is_relevant_ref_url(u: str) -> bool:
+    low = u.lower()
+    if any(
+        pat in low
+        for pat in (
+            "drive.google.com/",
+            "docs.google.com/document/d/",
+            "twitch.tv/",
+            "kick.com/",
+            "dropbox.com/",
+            "youtube.com/watch",
+            "youtu.be/",
+            "youtube.com/@",
+            "youtube.com/playlist",
+            "youtube.com/channel/",
+            "tiktok.com/",
+            "instagram.com/reel/",
+            "instagram.com/p/",
+            "vimeo.com/",
+            "loom.com/share/",
+            "frame.io/",
+        )
+    ):
+        return True
+    return _is_direct_video_asset_url(u)
+
+
+def _extract_relevant_urls_from_html(page_html: str) -> list[str]:
+    raw_matches: list[str] = []
+    for hm in HREF_ATTR_RE.finditer(page_html):
+        raw_matches.append(hm.group(1))
+    for tm in HTML_URL_RE.finditer(page_html):
+        raw_matches.append(tm.group(0))
 
     found: list[str] = []
     seen: set[str] = set()
-    for m in HTML_URL_RE.finditer(html):
-        u = m.group(0).rstrip(".,;:!?\"'")
-        low = u.lower()
+    for raw in raw_matches:
+        u = _unwrap_google_redirect(raw).rstrip(".,;:!?\"')\\")
+        if not u.startswith(("http://", "https://")):
+            continue
         if u in seen:
             continue
-        if any(
-            pat in low
-            for pat in (
-                "drive.google.com/",
-                "twitch.tv/videos/",
-                "kick.com/",
-                "dropbox.com/",
-                "youtube.com/watch",
-                "youtu.be/",
-                "youtube.com/@",
-                "youtube.com/playlist",
-                "frame.io/",
-            )
-        ) or _is_direct_video_asset_url(u):
+        if _is_relevant_ref_url(u):
             seen.add(u)
             found.append(u)
     return found
+
+
+async def _async_ssrf_request_hook(request: httpx.Request) -> None:
+    _validate_public_url(str(request.url))
+
+
+async def _fetch_google_doc(doc_url: str) -> tuple[str, list[str]]:
+    m = GOOGLE_DOC_ID_RE.search(doc_url)
+    if not m:
+        return "", []
+    doc_id = m.group(1)
+    html_url = f"https://docs.google.com/document/d/{doc_id}/export?format=html"
+    txt_url = f"https://docs.google.com/document/d/{doc_id}/export?format=txt"
+
+    _validate_public_url(doc_url)
+    extracted_urls: list[str] = []
+    plain_text = ""
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=15.0,
+            follow_redirects=True,
+            headers={"User-Agent": BROWSER_UA},
+            event_hooks={"request": [_async_ssrf_request_hook]},
+        ) as client:
+            html_res, txt_res = await asyncio.gather(
+                client.get(html_url),
+                client.get(txt_url),
+                return_exceptions=True,
+            )
+            if isinstance(html_res, httpx.Response) and html_res.status_code == 200:
+                extracted_urls = _extract_relevant_urls_from_html(html_res.text)
+            if isinstance(txt_res, httpx.Response) and txt_res.status_code == 200:
+                plain_text = (txt_res.text or "").strip().lstrip("\ufeff")
+                if len(plain_text) > 6000:
+                    plain_text = plain_text[:6000].rstrip() + "..."
+                for u in _extract_relevant_urls_from_html(plain_text):
+                    if u not in extracted_urls:
+                        extracted_urls.append(u)
+    except Exception:
+        return "", []
+    return plain_text, extracted_urls
+
+
+async def _crawl_portal_links(portal_url: str) -> list[str]:
+    try:
+        clean = _validate_public_url(portal_url)
+    except MediaIngestError:
+        return []
+    host = (urlparse(clean).hostname or "").lower()
+    if host in SKIP_PORTAL_HOSTS:
+        return []
+    try:
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            follow_redirects=True,
+            headers={"User-Agent": BROWSER_UA},
+            event_hooks={"request": [_async_ssrf_request_hook]},
+        ) as client:
+            resp = await client.get(clean)
+            if resp.status_code != 200 or "text/html" not in (resp.headers.get("content-type") or "").lower():
+                return []
+            page_html = resp.text
+    except Exception:
+        return []
+
+    return _extract_relevant_urls_from_html(page_html)
 
 
 async def discover_campaign_sources(
@@ -681,6 +783,586 @@ async def discover_campaign_sources(
         ),
         "cloud_importable_count": sum(1 for c in candidates if c.get("can_cloud_import")),
         "candidates": candidates,
+    }
+
+
+RAW_URL_EXTRACT_RE = re.compile(r"https?://[^\s\)\]>\"']+")
+TWITCH_CHANNEL_RE = re.compile(r"https?://(?:www\.)?twitch\.tv/([A-Za-z0-9_]{2,32})/?(?:$|[?#])", re.I)
+KICK_CHANNEL_RE = re.compile(r"https?://(?:www\.)?kick\.com/([A-Za-z0-9_]{2,32})/?(?:$|[?#])", re.I)
+DIRECT_SOCIAL_VIDEO_HOSTS = (
+    "instagram.com",
+    "vimeo.com",
+    "loom.com",
+    "x.com",
+    "twitter.com",
+)
+
+
+def _extract_input_urls(raw_input: str) -> list[str]:
+    text = (raw_input or "").strip()
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in RAW_URL_EXTRACT_RE.finditer(text):
+        u = m.group(0).rstrip(".,;:!?\"')\\")
+        if u and u not in seen:
+            seen.add(u)
+            found.append(u)
+    if not found and RAW_ID_RE.match(text):
+        found.append(f"https://drive.google.com/open?id={text}")
+    return found
+
+
+def _ref_url_priority(url: str) -> int:
+    low = url.lower()
+    if "drive.google.com/" in low:
+        return 0
+    if "dropbox.com/" in low or _is_direct_video_asset_url(url):
+        return 1
+    if "tiktok.com/" in low:
+        return 2
+    if "twitch.tv/videos/" in low or ("kick.com/" in low and "/video" in low):
+        return 3
+    if "docs.google.com/document/d/" in low:
+        return 4
+    if "youtube.com/" in low or "youtu.be/" in low:
+        return 5
+    return 6
+
+
+async def resolve_reference_link(
+    raw_input: str,
+    campaign_id: str | None,
+    auto_download: bool = True,
+) -> dict[str, Any]:
+    initial_urls = _extract_input_urls(raw_input)
+    if not initial_urls:
+        raise MediaIngestError(
+            "Paste a valid reference link (Google Drive folder/file, Google Doc, Dropbox, TikTok, Twitch/Kick, or MP4 URL)."
+        )
+
+    valid_initial: list[str] = []
+    last_validation_err: MediaIngestError | None = None
+    for u in initial_urls:
+        try:
+            valid_initial.append(_validate_public_url(u))
+        except MediaIngestError as exc:
+            last_validation_err = exc
+    if not valid_initial:
+        raise last_validation_err or MediaIngestError("No publicly accessible URL found.")
+
+    queue: list[str] = list(valid_initial)
+    visited: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    brief_parts: list[str] = []
+    extracted_urls: list[str] = []
+    title_hint = ""
+    warnings: list[str] = []
+    portals_crawled = 0
+    docs_fetched = 0
+    twitch_channels_probed = 0
+    primary_drive_error: MediaIngestError | None = None
+
+    def add_candidate(item: dict[str, Any]) -> None:
+        key = str(item.get("gdrive_file_id") or item.get("url") or "").strip()
+        if not key or key in seen_keys:
+            return
+        seen_keys.add(key)
+        candidates.append(item)
+
+    def add_drive_items(listed: dict[str, Any], folder_label: str = "") -> tuple[int, list[dict[str, Any]]]:
+        added_videos = 0
+        subfolders: list[dict[str, Any]] = []
+        for it in listed.get("items") or []:
+            fid = str(it.get("id") or "").strip()
+            if not fid:
+                continue
+            if it.get("is_folder"):
+                subfolders.append(it)
+            elif it.get("is_video"):
+                add_candidate(
+                    {
+                        "title": str(it.get("name") or f"Drive Video ({fid[:8]})"),
+                        "url": str(it.get("url") or f"https://drive.google.com/file/d/{fid}/view"),
+                        "channel": folder_label or "Google Drive Reference",
+                        "duration_sec": None,
+                        "thumbnail": str(it.get("thumbnail") or ""),
+                        "source_kind": "gdrive_file",
+                        "gdrive_file_id": fid,
+                        "provenance": "shared_reference",
+                        "provenance_label": "Shared Drive Reference — 1-Click Clip Ready",
+                        "can_cloud_import": True,
+                        "recommended_slice": None,
+                    }
+                )
+                added_videos += 1
+        return added_videos, subfolders
+
+    def enqueue_many(urls: list[str], limit: int = 20) -> None:
+        ordered = sorted(urls, key=_ref_url_priority)
+        added = 0
+        for u in ordered:
+            if u in visited or u in queue:
+                continue
+            try:
+                _validate_public_url(u)
+            except MediaIngestError:
+                continue
+            if u not in extracted_urls:
+                extracted_urls.append(u)
+            queue.append(u)
+            added += 1
+            if added >= limit:
+                break
+
+    while queue and len(visited) < 28:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+
+        try:
+            clean_url = _validate_public_url(cur)
+        except MediaIngestError:
+            continue
+
+        parsed = urlparse(clean_url)
+        host = (parsed.hostname or "").lower()
+        low = clean_url.lower()
+
+        # 1. Google Drive folder / file / open?id=...
+        if "drive.google.com" in host or (host == "docs.google.com" and "/file/d/" in low):
+            try:
+                kind, gid = extract_gdrive_id(clean_url)
+            except MediaIngestError as exc:
+                warnings.append(str(exc))
+                if len(valid_initial) == 1:
+                    primary_drive_error = exc
+                continue
+
+            if kind == "file":
+                display = f"Shared Drive Video ({gid[:8]})"
+                thumb = ""
+                is_vid = True
+                try:
+                    info = await asyncio.to_thread(list_gdrive_folder, clean_url)
+                    items = info.get("items") or []
+                    if items:
+                        display = str(items[0].get("name") or display)
+                        is_vid = bool(items[0].get("is_video", True))
+                except MediaIngestError as exc:
+                    warnings.append(str(exc))
+                    if len(valid_initial) == 1:
+                        primary_drive_error = exc
+                    continue
+
+                if not is_vid:
+                    warnings.append(f"'{display}' on Google Drive is not a video file.")
+                    continue
+                if not title_hint:
+                    title_hint = display
+                add_candidate(
+                    {
+                        "title": display,
+                        "url": clean_url,
+                        "channel": "Google Drive Reference",
+                        "duration_sec": None,
+                        "thumbnail": thumb,
+                        "source_kind": "gdrive_file",
+                        "gdrive_file_id": gid,
+                        "provenance": "shared_reference",
+                        "provenance_label": "Shared Drive Reference — 1-Click Clip Ready",
+                        "can_cloud_import": True,
+                        "recommended_slice": None,
+                    }
+                )
+            else:
+                try:
+                    listed = await asyncio.to_thread(list_gdrive_folder, clean_url)
+                except MediaIngestError as exc:
+                    warnings.append(str(exc))
+                    if len(valid_initial) == 1:
+                        primary_drive_error = exc
+                    continue
+
+                if listed.get("kind") == "file":
+                    items = listed.get("items") or []
+                    if items:
+                        it = items[0]
+                        if it.get("is_video", True):
+                            if not title_hint:
+                                title_hint = str(it.get("name") or "")
+                            add_candidate(
+                                {
+                                    "title": str(it.get("name") or f"Shared Drive Video ({gid[:8]})"),
+                                    "url": clean_url,
+                                    "channel": "Google Drive Reference",
+                                    "duration_sec": None,
+                                    "thumbnail": "",
+                                    "source_kind": "gdrive_file",
+                                    "gdrive_file_id": gid,
+                                    "provenance": "shared_reference",
+                                    "provenance_label": "Shared Drive Reference — 1-Click Clip Ready",
+                                    "can_cloud_import": True,
+                                    "recommended_slice": None,
+                                }
+                            )
+                        else:
+                            warnings.append(f"'{it.get('name')}' on Google Drive is not a video file.")
+                else:
+                    folder_title = str(listed.get("title") or "Google Drive Folder")
+                    if not title_hint:
+                        title_hint = folder_title
+                    added_vids, subfolders = add_drive_items(listed, folder_label=folder_title)
+                    remaining_subfolders = list(subfolders)
+                    if added_vids == 0 and subfolders:
+                        inspected = subfolders[:3]
+                        remaining_subfolders = subfolders[3:]
+                        sub_results = await asyncio.gather(
+                            *(
+                                asyncio.to_thread(
+                                    list_gdrive_folder,
+                                    f"https://drive.google.com/drive/folders/{sf['id']}",
+                                )
+                                for sf in inspected
+                            ),
+                            return_exceptions=True,
+                        )
+                        for sf, sres in zip(inspected, sub_results):
+                            if isinstance(sres, dict):
+                                sub_name = str(sres.get("title") or sf.get("name") or "Subfolder")
+                                sv_count, nested_subs = add_drive_items(sres, folder_label=sub_name)
+                                if sv_count == 0:
+                                    remaining_subfolders.append(sf)
+                                remaining_subfolders.extend(nested_subs)
+                            else:
+                                remaining_subfolders.append(sf)
+
+                    for sf in remaining_subfolders:
+                        sfid = str(sf.get("id") or "").strip()
+                        if not sfid:
+                            continue
+                        add_candidate(
+                            {
+                                "title": str(sf.get("name") or "Drive Subfolder"),
+                                "url": str(sf.get("url") or f"https://drive.google.com/drive/folders/{sfid}"),
+                                "channel": folder_title,
+                                "duration_sec": None,
+                                "thumbnail": "",
+                                "source_kind": "gdrive_folder",
+                                "gdrive_file_id": sfid,
+                                "provenance": "shared_reference",
+                                "provenance_label": "Drive Folder — Click to Browse",
+                                "can_cloud_import": False,
+                                "recommended_slice": None,
+                            }
+                        )
+            continue
+
+        # 2. Google Doc brief
+        if GOOGLE_DOC_ID_RE.search(clean_url):
+            if docs_fetched >= 2:
+                continue
+            docs_fetched += 1
+            doc_text, doc_urls = await _fetch_google_doc(clean_url)
+            if doc_text:
+                brief_parts.append(doc_text)
+            if doc_urls:
+                enqueue_many(doc_urls, limit=18)
+                if not title_hint:
+                    title_hint = "Google Doc Reference Brief"
+            else:
+                warnings.append("Google Doc was readable but contained no video links (or requires sign-in).")
+            continue
+
+        # 3. Dropbox single-file or direct video URL
+        db_norm = _normalize_dropbox_url(clean_url)
+        is_dropbox_file = host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path)
+        if is_dropbox_file or (
+            parsed.path.lower().endswith((".mp4", ".mov", ".webm", ".m4v"))
+            or "cdn.contentrewards.com" in host
+            or "crusercontent.com" in host
+            or host.endswith(".r2.dev")
+        ):
+            name_part = unquote(parsed.path.rstrip("/").split("/")[-1] or "Shared Video")
+            if len(name_part) > 90:
+                name_part = name_part[:87].rstrip() + "..."
+            if not title_hint:
+                title_hint = name_part
+            add_candidate(
+                {
+                    "title": name_part if name_part and "." in name_part else f"Shared Video ({host})",
+                    "url": db_norm,
+                    "channel": "Dropbox Reference" if is_dropbox_file else host,
+                    "duration_sec": None,
+                    "thumbnail": "",
+                    "source_kind": "direct_import",
+                    "gdrive_file_id": None,
+                    "provenance": "shared_reference",
+                    "provenance_label": (
+                        "Shared Dropbox Video — 1-Click Clip Ready"
+                        if is_dropbox_file
+                        else "Direct Video Asset — 1-Click Clip Ready"
+                    ),
+                    "can_cloud_import": True,
+                    "recommended_slice": None,
+                }
+            )
+            continue
+
+        # 4. TikTok video or @handle profile
+        if "tiktok.com" in host:
+            if "/video/" in low and "/photo/" not in low:
+                m_h = TIKTOK_HANDLE_RE.search(clean_url)
+                t_handle = m_h.group(1) if m_h else "tiktok"
+                add_candidate(
+                    {
+                        "title": f"Shared TikTok Video (@{t_handle})",
+                        "url": clean_url,
+                        "channel": f"@{t_handle}",
+                        "duration_sec": None,
+                        "thumbnail": "",
+                        "source_kind": "direct_import",
+                        "gdrive_file_id": None,
+                        "provenance": "shared_reference",
+                        "provenance_label": "Shared TikTok Video — 1-Click Clip Ready",
+                        "can_cloud_import": True,
+                        "recommended_slice": None,
+                    }
+                )
+            else:
+                m_h = TIKTOK_HANDLE_RE.search(clean_url)
+                if m_h:
+                    handle = m_h.group(1)
+                    if not title_hint:
+                        title_hint = f"@{handle} TikTok Videos"
+                    entries = await asyncio.to_thread(_ytdlp_tiktok_profile_videos, handle, 10)
+                    for ent in entries:
+                        norm = _normalize_tiktok_entry(ent, handle)
+                        if norm:
+                            add_candidate(norm)
+            continue
+
+        # 5. Twitch / Kick VODs, clips, or channels
+        if "twitch.tv" in host or "kick.com" in host:
+            is_vod = "twitch.tv/videos/" in low or ("kick.com/" in low and "/video" in low)
+            is_clip = "clips.twitch.tv" in host or "/clip/" in low
+            if is_vod or is_clip:
+                add_candidate(
+                    {
+                        "title": f"{'VOD' if is_vod else 'Clip'} ({host})",
+                        "url": clean_url,
+                        "channel": host,
+                        "duration_sec": None,
+                        "thumbnail": "",
+                        "source_kind": "direct_import",
+                        "gdrive_file_id": None,
+                        "provenance": "shared_reference",
+                        "provenance_label": "Stream VOD — 60s Slice Ready" if is_vod else "Stream Clip — 1-Click Clip Ready",
+                        "can_cloud_import": True,
+                        "recommended_slice": {"start_sec": 60, "end_sec": 120, "label": "Import 60s VOD Slice"}
+                        if is_vod
+                        else None,
+                    }
+                )
+            elif twitch_channels_probed < 3:
+                tm = TWITCH_CHANNEL_RE.match(clean_url)
+                km = KICK_CHANNEL_RE.match(clean_url)
+                if tm:
+                    twitch_channels_probed += 1
+                    chan = tm.group(1)
+                    entries = await asyncio.to_thread(_ytdlp_flat_playlist, f"https://www.twitch.tv/{chan}/videos", 4)
+                    for ent in entries:
+                        vurl = str(ent.get("url") or ent.get("webpage_url") or "").strip()
+                        if not vurl.startswith("http"):
+                            vid = str(ent.get("id") or "").strip()
+                            if vid:
+                                vurl = f"https://www.twitch.tv/videos/{vid}"
+                        if not vurl.startswith("http"):
+                            continue
+                        dur = ent.get("duration")
+                        dur_sec = int(float(dur)) if isinstance(dur, (int, float)) and dur > 0 else None
+                        add_candidate(
+                            {
+                                "title": str(ent.get("title") or f"{chan} Twitch VOD"),
+                                "url": vurl,
+                                "channel": f"twitch.tv/{chan}",
+                                "duration_sec": dur_sec,
+                                "thumbnail": str(ent.get("thumbnail") or ""),
+                                "source_kind": "direct_import",
+                                "gdrive_file_id": None,
+                                "provenance": "shared_reference",
+                                "provenance_label": "Twitch VOD — 60s Slice Ready",
+                                "can_cloud_import": True,
+                                "recommended_slice": {"start_sec": 60, "end_sec": 120, "label": "Import 60s VOD Slice"},
+                            }
+                        )
+                elif km:
+                    twitch_channels_probed += 1
+                    chan = km.group(1)
+                    entries = await asyncio.to_thread(_ytdlp_flat_playlist, f"https://kick.com/{chan}/videos", 4)
+                    for ent in entries:
+                        vurl = str(ent.get("url") or ent.get("webpage_url") or "").strip()
+                        if not vurl.startswith("http"):
+                            continue
+                        dur = ent.get("duration")
+                        dur_sec = int(float(dur)) if isinstance(dur, (int, float)) and dur > 0 else None
+                        add_candidate(
+                            {
+                                "title": str(ent.get("title") or f"{chan} Kick VOD"),
+                                "url": vurl,
+                                "channel": f"kick.com/{chan}",
+                                "duration_sec": dur_sec,
+                                "thumbnail": str(ent.get("thumbnail") or ""),
+                                "source_kind": "direct_import",
+                                "gdrive_file_id": None,
+                                "provenance": "shared_reference",
+                                "provenance_label": "Kick VOD — 60s Slice Ready",
+                                "can_cloud_import": True,
+                                "recommended_slice": {"start_sec": 60, "end_sec": 120, "label": "Import 60s VOD Slice"},
+                            }
+                        )
+            continue
+
+        # 6. Instagram / Vimeo / Loom / X
+        if any(host.endswith(dh) or host == dh for dh in DIRECT_SOCIAL_VIDEO_HOSTS):
+            add_candidate(
+                {
+                    "title": f"Shared Video ({host})",
+                    "url": clean_url,
+                    "channel": host,
+                    "duration_sec": None,
+                    "thumbnail": "",
+                    "source_kind": "direct_import",
+                    "gdrive_file_id": None,
+                    "provenance": "shared_reference",
+                    "provenance_label": "Shared Video Link — 1-Click Clip Ready",
+                    "can_cloud_import": True,
+                    "recommended_slice": None,
+                }
+            )
+            continue
+
+        # 7. YouTube
+        if _is_youtube_url(clean_url):
+            if _is_youtube_collection(clean_url):
+                target = clean_url
+                if "/videos" not in low and "/streams" not in low and "playlist" not in low:
+                    target = clean_url.rstrip("/") + "/videos"
+                entries = await asyncio.to_thread(_ytdlp_flat_playlist, target, 6)
+                for ent in entries:
+                    norm = _normalize_yt_entry(
+                        ent,
+                        provenance="shared_reference",
+                        provenance_label="Shared YouTube Source (Open & Upload MP4)",
+                    )
+                    if norm:
+                        add_candidate(norm)
+            else:
+                probed = await asyncio.to_thread(_ytdlp_probe_single_url, clean_url)
+                if probed:
+                    norm = _normalize_yt_entry(
+                        probed,
+                        provenance="shared_reference",
+                        provenance_label="Shared YouTube Video (Open or Upload MP4)",
+                    )
+                    if norm:
+                        add_candidate(norm)
+                else:
+                    add_candidate(
+                        {
+                            "title": "Shared YouTube Video",
+                            "url": clean_url,
+                            "channel": "YouTube",
+                            "duration_sec": None,
+                            "thumbnail": "",
+                            "source_kind": "youtube_external",
+                            "gdrive_file_id": None,
+                            "provenance": "shared_reference",
+                            "provenance_label": "Shared YouTube Video (Open or Upload MP4)",
+                            "can_cloud_import": False,
+                            "recommended_slice": None,
+                        }
+                    )
+            continue
+
+        # 8. Generic reference portal (e.g., reachclipping.com, whop.site, Notion/Linktree)
+        if host not in SKIP_PORTAL_HOSTS and portals_crawled < 3:
+            portals_crawled += 1
+            crawled = await _crawl_portal_links(clean_url)
+            if crawled:
+                enqueue_many(crawled, limit=20)
+                if not title_hint:
+                    title_hint = host
+
+    if primary_drive_error and not candidates and not brief_parts:
+        raise primary_drive_error
+
+    extracted_brief_text = "\n\n".join(brief_parts).strip()
+    cloud_importable = [c for c in candidates if c.get("can_cloud_import")]
+    imported_source: dict[str, Any] | None = None
+    mode = "collection"
+    message = ""
+
+    if auto_download and len(cloud_importable) == 1:
+        sole = cloud_importable[0]
+        try:
+            if sole.get("source_kind") == "gdrive_file" and sole.get("gdrive_file_id"):
+                imported_source = await asyncio.to_thread(
+                    download_gdrive_file,
+                    str(sole["gdrive_file_id"]),
+                    campaign_id,
+                    str(sole.get("title") or ""),
+                )
+            else:
+                sl = sole.get("recommended_slice") or {}
+                imported_source = await asyncio.to_thread(
+                    ingest_video_url,
+                    str(sole["url"]),
+                    campaign_id,
+                    sl.get("start_sec"),
+                    sl.get("end_sec"),
+                )
+            mode = "imported"
+            message = f"Automatically fetched '{imported_source['filename']}' ({imported_source['duration_sec']}s) — ready for 1-click clipping!"
+        except MediaIngestError as exc:
+            warnings.append(str(exc))
+            message = str(exc)
+    elif auto_download and not cloud_importable and len(candidates) == 1 and _is_youtube_url(str(candidates[0].get("url") or "")):
+        yt_url = str(candidates[0]["url"])
+        try:
+            imported_source = await asyncio.to_thread(ingest_video_url, yt_url, campaign_id)
+            mode = "imported"
+            message = f"Automatically fetched '{imported_source['filename']}' ({imported_source['duration_sec']}s)!"
+        except MediaIngestError as exc:
+            warnings.append(str(exc))
+            message = str(exc)
+
+    if not message:
+        if cloud_importable:
+            message = f"Found {len(cloud_importable)} cloud-ready video(s) from your reference link! Tap '\u26A1 1-Click Clip' on any video below."
+        elif candidates:
+            message = f"Found {len(candidates)} link(s) from your reference material."
+            if warnings:
+                message += f" Note: {warnings[0]}"
+        elif warnings:
+            message = warnings[0]
+        elif extracted_brief_text:
+            message = "Extracted brief text from Google Doc — no direct video links found inside."
+        else:
+            message = "No downloadable video links found at that URL. Try pasting the direct Google Drive folder/file or MP4 link."
+
+    return {
+        "mode": mode,
+        "title": title_hint or "Shared Reference Materials",
+        "message": message,
+        "source": imported_source,
+        "candidates": candidates,
+        "extracted_brief_text": extracted_brief_text,
+        "extracted_urls": extracted_urls or valid_initial,
+        "warnings": warnings,
     }
 
 

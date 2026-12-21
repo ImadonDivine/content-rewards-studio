@@ -1,4 +1,4 @@
-const CACHE_NAME = "cr-studio-v1";
+const CACHE_NAME = "cr-studio-v2";
 const PRECACHE_URLS = [
   "/",
   "/static/index.css",
@@ -33,7 +33,7 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/media/")) return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/media/") || url.pathname === "/share") return;
 
   if (req.mode === "navigate" || url.pathname === "/" || url.pathname.startsWith("/static/") || url.pathname === "/manifest.webmanifest") {
     event.respondWith(

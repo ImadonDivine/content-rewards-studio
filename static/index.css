@@ -796,6 +796,59 @@ a:hover {
   font-size: 12px;
 }
 
+/* Quick Reference Link Drop Bar */
+.ref-drop-bar {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  background: var(--bg-canvas);
+  border: 1px solid hsla(158, 64%, 48%, 0.35);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ref-drop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ref-drop-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ref-drop-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.ref-drop-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ref-drop-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gdrive-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* Source Loader Tabs */
 .sub-tabs {
   display: flex;
@@ -1485,6 +1538,32 @@ a:hover {
   .video-9-16 {
     max-width: 280px;
     margin: 0 auto;
+  }
+  .ref-drop-bar,
+  .ref-drop-controls,
+  .ref-drop-actions,
+  .gdrive-item {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .ref-drop-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ref-drop-actions .btn {
+    width: 100%;
+    min-height: 42px;
+  }
+  .gdrive-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .gdrive-item-actions {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+  .gdrive-item-actions .btn {
+    min-height: 40px;
   }
   .video-actions-stack .btn {
     min-height: 44px;

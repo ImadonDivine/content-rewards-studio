@@ -74,14 +74,14 @@
     <!-- VIEW 1: CAMPAIGN DISCOVER & ROI LEADERBOARD -->
     <section id="section-discover" aria-label="Campaign Finder">
       <div class="panel direct-lookup-bar">
-        <label for="input-direct-campaign">Jump by Campaign Link / ID:</label>
+        <label for="input-direct-campaign">Paste Campaign or Reference Link:</label>
         <input
           id="input-direct-campaign"
           class="input"
           type="text"
-          placeholder="Paste https://contentrewards.com/c/campaigns/... or campaign UUID"
+          placeholder="Paste Content Rewards campaign link OR Google Drive / Dropbox / TikTok / MP4 reference link..."
         />
-        <button type="button" id="btn-load-direct" class="btn btn-primary">Inspect &amp; Clip</button>
+        <button type="button" id="btn-load-direct" class="btn btn-primary">Open / Get Video</button>
       </div>
 
       <div id="filter-toolbar" class="panel filter-toolbar">
@@ -289,6 +289,29 @@
               <span id="source-count-badge" class="badge mono">0 loaded</span>
             </h3>
 
+            <div class="ref-drop-bar" role="region" aria-label="Paste or share reference materials link">
+              <div class="ref-drop-head">
+                <span class="ref-drop-title">Paste or Share Reference Materials Link</span>
+                <span class="badge badge-ok">Auto-Fetch &middot; No Wall</span>
+              </div>
+              <p class="ref-drop-sub">
+                Joined a campaign? Paste its Google Drive folder/file, Google Doc brief, Dropbox, TikTok, or video link &mdash; videos load automatically.
+              </p>
+              <div class="ref-drop-controls">
+                <input
+                  id="input-quick-ref-link"
+                  class="input"
+                  type="text"
+                  placeholder="Paste reference link (Drive, Doc, Dropbox, TikTok, MP4)..."
+                />
+                <div class="ref-drop-actions">
+                  <button type="button" id="btn-paste-ref-link" class="btn btn-sm">Paste</button>
+                  <button type="button" id="btn-fetch-ref-link" class="btn btn-primary btn-sm">Get Video(s)</button>
+                  <button type="button" id="btn-autoclip-ref-link" class="btn btn-sm">&#9889; Get &amp; 1-Click Clip</button>
+                </div>
+              </div>
+            </div>
+
             <div class="sub-tabs" role="tablist">
               <button type="button" id="tab-src-auto" class="sub-tab active" data-src-tab="auto">Campaign Footage</button>
               <button type="button" id="tab-src-gdrive" class="sub-tab" data-src-tab="gdrive">Google Drive</button>
@@ -319,8 +342,11 @@
             </div>
 
             <div id="pane-src-gdrive" class="source-pane hidden">
+              <p style="margin: 0; font-size: 12px; color: var(--text-secondary);">
+                Public Google Drive folders and video files (&ldquo;Anyone with the link&rdquo;) work directly &mdash; no Google sign-in required.
+              </p>
               <div class="inline-form">
-                <input id="input-gdrive-url" class="input" type="text" placeholder="Paste Google Drive folder or file URL (or Drive ID)" />
+                <input id="input-gdrive-url" class="input" type="text" placeholder="Paste public Google Drive folder or file URL (or Drive ID)" />
                 <button type="button" id="btn-browse-gdrive" class="btn">Browse Drive</button>
               </div>
               <div id="gdrive-items-list" class="gdrive-list hidden"></div>
