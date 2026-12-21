@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+pydantic
+python-multipart
+httpx
+numpy
+yt-dlp
+yt-dlp-ejs
+faster-whisper

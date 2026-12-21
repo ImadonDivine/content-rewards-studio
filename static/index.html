@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Content Rewards Clipping Studio — TikTok ROI Finder &amp; 9:16 Auto-Clipper</title>
+  <meta name="description" content="Find highest-ROI TikTok clipping campaigns on Content Rewards, inspect payout rules and requirements, and render 1080x1920 word-captioned MP4 clips with compliant post copy." />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="theme-color" content="#0d1016" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="CR Studio" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/index.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-block">
+        <div class="brand-mark" aria-hidden="true">CR</div>
+        <div>
+          <h1 class="brand-title">Content Rewards Clipping Studio</h1>
+          <p class="brand-sub">Pure-ROI TikTok campaign finder, rule extractor, and automated 9:16 captioned clip builder</p>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <div class="kpi-strip" aria-label="Live marketplace stats">
+          <div class="kpi-item">
+            <span class="kpi-label">Active Pool</span>
+            <span class="kpi-value mono" id="kpi-active-count">—</span>
+          </div>
+          <div class="kpi-item">
+            <span class="kpi-label">Peak Rate</span>
+            <span class="kpi-value mono" id="kpi-peak-rate">—</span>
+          </div>
+          <div class="kpi-item">
+            <span class="kpi-label">Open Budget</span>
+            <span class="kpi-value mono" id="kpi-open-budget">—</span>
+          </div>
+          <div class="kpi-item">
+            <span class="kpi-label">New-Acct Ready</span>
+            <span class="kpi-value mono" id="kpi-new-ready">—</span>
+          </div>
+        </div>
+
+        <nav class="view-tabs" aria-label="Workspace views">
+          <button type="button" id="nav-discover" class="view-tab active">Campaign Finder</button>
+          <button type="button" id="nav-studio" class="view-tab" disabled>Clip Studio</button>
+        </nav>
+
+        <button type="button" id="btn-install-pwa" class="btn btn-primary btn-sm hidden">Install App</button>
+        <button type="button" id="btn-refresh-campaigns" class="btn">Refresh Feed</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-shell">
+    <div id="pwa-install-banner" class="panel pwa-install-banner hidden" role="region" aria-label="Install phone app">
+      <div class="pwa-install-copy">
+        <strong id="pwa-install-title">Install CR Studio on your phone</strong>
+        <span id="pwa-install-desc">Add to your Home Screen for full-screen clipping and direct TikTok Share Sheet export.</span>
+      </div>
+      <div class="pwa-install-actions">
+        <button type="button" id="btn-banner-install" class="btn btn-primary btn-sm">Install App</button>
+        <button type="button" id="btn-banner-dismiss" class="btn btn-sm" aria-label="Dismiss install banner">&times;</button>
+      </div>
+    </div>
+
+    <!-- VIEW 1: CAMPAIGN DISCOVER & ROI LEADERBOARD -->
+    <section id="section-discover" aria-label="Campaign Finder">
+      <div class="panel direct-lookup-bar">
+        <label for="input-direct-campaign">Jump by Campaign Link / ID:</label>
+        <input
+          id="input-direct-campaign"
+          class="input"
+          type="text"
+          placeholder="Paste https://contentrewards.com/c/campaigns/... or campaign UUID"
+        />
+        <button type="button" id="btn-load-direct" class="btn btn-primary">Inspect &amp; Clip</button>
+      </div>
+
+      <div id="filter-toolbar" class="panel filter-toolbar">
+        <div class="filter-row">
+          <div class="filter-field">
+            <label for="filter-search">Search Campaigns</label>
+            <input id="filter-search" class="input" type="search" placeholder="Brand, creator, niche, keyword..." />
+          </div>
+          <div class="filter-field filter-field-secondary">
+            <label for="filter-platform">Platform</label>
+            <select id="filter-platform" class="select">
+              <option value="tiktok" selected>TikTok</option>
+              <option value="all">All Platforms</option>
+              <option value="instagram">Instagram Reels</option>
+              <option value="youtube">YouTube Shorts</option>
+              <option value="x">X (Twitter)</option>
+              <option value="facebook">Facebook</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label for="filter-sort">Rank By</label>
+            <select id="filter-sort" class="select">
+              <option value="roi_desc" selected>Best for New Account (Acceptance + ROI)</option>
+              <option value="acceptance_desc">Highest Acceptance Rate</option>
+              <option value="raw_roi_desc">Pure Payout ROI</option>
+              <option value="rate_desc">Highest $/1K Rate</option>
+              <option value="budget_desc">Most Remaining Budget</option>
+              <option value="low_comp">Lowest Competition ($/Creator)</option>
+              <option value="newest">Newest Launched</option>
+            </select>
+          </div>
+          <div class="filter-field filter-field-secondary">
+            <label for="filter-min-rate">Min Rate ($/1K)</label>
+            <select id="filter-min-rate" class="select">
+              <option value="0" selected>Any Rate</option>
+              <option value="0.75">$0.75+ / 1K</option>
+              <option value="1.00">$1.00+ / 1K</option>
+              <option value="1.50">$1.50+ / 1K</option>
+              <option value="2.00">$2.00+ / 1K</option>
+            </select>
+          </div>
+          <div class="filter-field filter-field-secondary">
+            <label for="filter-min-acceptance">Min Acceptance</label>
+            <select id="filter-min-acceptance" class="select">
+              <option value="0" selected>Any Acceptance</option>
+              <option value="60">60+ Moderate+</option>
+              <option value="75">75+ High</option>
+              <option value="85">85+ Very High</option>
+            </select>
+          </div>
+          <div class="filter-field filter-field-secondary">
+            <label for="filter-min-budget">Min Pool Left</label>
+            <select id="filter-min-budget" class="select">
+              <option value="0" selected>Any Budget</option>
+              <option value="500">$500+ left</option>
+              <option value="2000">$2,000+ left</option>
+              <option value="5000">$5,000+ left</option>
+              <option value="10000">$10,000+ left</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="filter-toggles">
+          <div class="toggle-group filter-secondary">
+            <label class="chk-label">
+              <input type="checkbox" id="toggle-new-account" />
+              New TikTok Account Friendly Only
+            </label>
+            <label class="chk-label">
+              <input type="checkbox" id="toggle-no-app" />
+              Instant Join Only (No Application)
+            </label>
+            <label class="chk-label">
+              <input type="checkbox" id="toggle-hide-geo" />
+              Hide Geo / Tier-1 Restricted
+            </label>
+            <label class="chk-label">
+              <input type="checkbox" id="toggle-bookmarked" />
+              Saved Only
+            </label>
+          </div>
+          <div class="mobile-filter-bar">
+            <button type="button" id="btn-toggle-mobile-filters" class="btn btn-sm btn-mobile-filters" aria-expanded="false">Filters</button>
+            <div class="results-meta" id="discover-results-meta">Loading live campaigns...</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="discover-error" class="status-banner status-error hidden"></div>
+
+      <div class="panel campaign-table-wrap">
+        <table class="campaign-table">
+          <thead>
+            <tr>
+              <th>ROI</th>
+              <th>Acceptance</th>
+              <th>Campaign &amp; Brand</th>
+              <th>TikTok Rate &amp; Cap</th>
+              <th>Budget Runway</th>
+              <th>Competition</th>
+              <th>Signals &amp; Risks</th>
+              <th style="text-align: right;">Action</th>
+            </tr>
+          </thead>
+          <tbody id="campaign-list-body">
+            <tr>
+              <td colspan="8" style="text-align: center; padding: 36px; color:var(--text-secondary);">
+                Fetching live Content Rewards campaigns...
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="campaign-mobile-cards" class="campaign-mobile-cards" aria-label="Campaigns list">
+        <div class="panel" style="padding: 24px; text-align: center; color: var(--text-secondary); font-size: 13px;">
+          Fetching live Content Rewards campaigns...
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: CAMPAIGN BRIEF INSPECTOR & 9:16 CLIP STUDIO -->
+    <section id="section-studio" class="hidden" aria-label="Campaign Clip Studio">
+      <div class="panel studio-topbar">
+        <div class="studio-title-group">
+          <button type="button" id="btn-back-discover" class="btn btn-sm">&larr; Back</button>
+          <div>
+            <h2 id="studio-campaign-title" class="studio-campaign-title">Select a campaign</h2>
+            <div id="studio-campaign-subtitle" style="font-size: 12px; color: var(--text-secondary);"></div>
+          </div>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <button type="button" id="btn-bookmark-campaign" class="btn btn-sm">Save Campaign</button>
+          <a id="link-external-campaign" href="#" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-sm">
+            Open &amp; Join on Content Rewards &nearr;
+          </a>
+        </div>
+      </div>
+
+      <div class="mobile-studio-tabs" role="tablist" aria-label="Studio sections">
+        <button type="button" class="mob-studio-tab active" data-mobile-studio-tab="clip">&#9889; 1-Click Clip</button>
+        <button type="button" class="mob-studio-tab" data-mobile-studio-tab="rules">Rules &amp; Brief</button>
+        <button type="button" class="mob-studio-tab" data-mobile-studio-tab="export">Export &amp; Share</button>
+      </div>
+
+      <div id="studio-grid" class="studio-grid" data-mobile-tab="clip">
+        <!-- LEFT COLUMN: CONTRACT & REQUIREMENTS -->
+        <div class="studio-col" id="panel-contract">
+          <article class="panel card-block">
+            <h3 class="card-heading">
+              <span>Payout Math &amp; Platform Rules</span>
+              <span class="heading-badges">
+                <span id="studio-acceptance-badge" class="badge mono">Acceptance —</span>
+                <span id="studio-roi-badge" class="badge badge-ok mono">ROI —</span>
+              </span>
+            </h3>
+            <table class="payout-table">
+              <thead>
+                <tr>
+                  <th>Platform</th>
+                  <th>Rate / 1K</th>
+                  <th>Min Views</th>
+                  <th>Max Cap</th>
+                </tr>
+              </thead>
+              <tbody id="studio-payout-body"></tbody>
+            </table>
+            <p id="studio-payout-timing" style="margin: 10px 0 0; font-size: 12px; color: var(--text-secondary);"></p>
+          </article>
+
+          <article class="panel card-block">
+            <h3 class="card-heading">
+              <span>Extracted Requirements &amp; Source Links</span>
+              <span id="studio-duration-badge" class="badge mono">12s–58s</span>
+            </h3>
+            <div id="studio-description" class="brief-text-box"></div>
+            <div id="studio-rules-grid" class="rules-grid"></div>
+
+            <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-hairline);">
+              <div class="field-group">
+                <label for="textarea-custom-brief">Paste Full Joined Brief / Extra Guidelines (saved locally &amp; re-parsed):</label>
+                <textarea
+                  id="textarea-custom-brief"
+                  class="textarea"
+                  placeholder="After joining on Content Rewards, paste any private rule list, required hashtags, banned claims, or Google Drive footage URLs here..."
+                ></textarea>
+              </div>
+              <div style="display: flex; justify-content: flex-end; margin-top: 8px;">
+                <button type="button" id="btn-save-brief" class="btn btn-sm">Save &amp; Re-Parse Rules</button>
+              </div>
+            </div>
+          </article>
+
+          <article class="panel card-block">
+            <h3 class="card-heading">Top Performing Clips in This Campaign</h3>
+            <div id="studio-top-clips" class="top-clips-list"></div>
+          </article>
+        </div>
+
+        <!-- RIGHT COLUMN: SOURCE INGESTION, TRANSCRIPTION, 9:16 RENDER & COMPLIANCE -->
+        <div class="studio-col" id="panel-clipper">
+          <article id="card-step-1" class="panel card-block">
+            <h3 class="card-heading">
+              <span>Step 1 &mdash; Load Source Footage</span>
+              <span id="source-count-badge" class="badge mono">0 loaded</span>
+            </h3>
+
+            <div class="sub-tabs" role="tablist">
+              <button type="button" id="tab-src-auto" class="sub-tab active" data-src-tab="auto">Campaign Footage</button>
+              <button type="button" id="tab-src-gdrive" class="sub-tab" data-src-tab="gdrive">Google Drive</button>
+              <button type="button" id="tab-src-url" class="sub-tab" data-src-tab="url">Video URL / VOD</button>
+              <button type="button" id="tab-src-upload" class="sub-tab" data-src-tab="upload">Upload MP4</button>
+              <button type="button" id="tab-src-demo" class="sub-tab" data-src-tab="demo">Synthetic Test Clip</button>
+            </div>
+
+            <div id="pane-src-auto" class="source-pane">
+              <div id="auto-sources-banner" class="auto-banner">
+                <span id="auto-sources-banner-text">Scanning campaign assets, portals, and creator channels...</span>
+                <button type="button" id="btn-unlock-official" class="btn btn-primary btn-sm hidden">Join &amp; Unlock Official Assets</button>
+              </div>
+              <div class="inline-form">
+                <input id="input-discover-query" class="input" type="text" placeholder="Refine creator, brand, podcast, or video search..." />
+                <button type="button" id="btn-discover-sources" class="btn">Search Footage</button>
+              </div>
+              <div id="discovered-sources-list" class="discovered-list"></div>
+            </div>
+
+            <div id="pane-src-demo" class="source-pane hidden">
+              <p style="margin: 0; font-size: 12.5px; color: var(--text-secondary);">
+                Generate a 25-second spoken 16:9 synthetic test clip tailored to this campaign to test transcription, 9:16 captioning, and compliance without real footage.
+              </p>
+              <div>
+                <button type="button" id="btn-load-demo" class="btn">Generate Synthetic Test Clip</button>
+              </div>
+            </div>
+
+            <div id="pane-src-gdrive" class="source-pane hidden">
+              <div class="inline-form">
+                <input id="input-gdrive-url" class="input" type="text" placeholder="Paste Google Drive folder or file URL (or Drive ID)" />
+                <button type="button" id="btn-browse-gdrive" class="btn">Browse Drive</button>
+              </div>
+              <div id="gdrive-items-list" class="gdrive-list hidden"></div>
+            </div>
+
+            <div id="pane-src-url" class="source-pane hidden">
+              <div class="inline-form">
+                <input id="input-video-url" class="input" type="url" placeholder="https://www.youtube.com/watch?v=... or direct .mp4 URL" />
+                <button type="button" id="btn-fetch-url" class="btn btn-primary">Download</button>
+              </div>
+              <div class="inline-form" style="font-size: 12px; color: var(--text-secondary);">
+                <span>Optional VOD slice (sec):</span>
+                <input id="input-url-start" class="input mono" type="number" min="0" placeholder="Start (e.g. 60)" style="max-width: 130px;" />
+                <input id="input-url-end" class="input mono" type="number" min="1" placeholder="End (e.g. 240)" style="max-width: 130px;" />
+              </div>
+            </div>
+
+            <div id="pane-src-upload" class="source-pane hidden">
+              <div class="inline-form">
+                <input id="input-upload-file" class="input" type="file" accept="video/*" />
+                <button type="button" id="btn-upload-source" class="btn btn-primary">Upload Video</button>
+              </div>
+            </div>
+
+            <div id="source-status-msg" class="status-banner status-info hidden"></div>
+
+            <div id="source-selector-wrap" class="hidden" style="margin-top: 12px;">
+              <div class="rule-label" style="margin-bottom: 6px;">Loaded Campaign Sources</div>
+              <div id="source-selector-list" class="chips-wrap"></div>
+            </div>
+
+            <div id="active-source-bar" class="active-source-bar hidden">
+              <div>
+                <div id="active-source-name" style="font-weight: 600; font-size: 13px;">—</div>
+                <div id="active-source-meta" class="mono" style="font-size: 11.5px; color: var(--text-secondary);">—</div>
+              </div>
+              <div class="source-bar-actions">
+                <button type="button" id="btn-auto-clip-source" class="btn btn-primary btn-sm">&#9889; 1-Click Auto-Clip</button>
+                <button type="button" id="btn-transcribe" class="btn btn-sm">Transcribe &amp; Find Viral Moments</button>
+              </div>
+            </div>
+          </article>
+
+          <article id="card-step-2" class="panel card-block">
+            <h3 class="card-heading">
+              <span>Step 2 &mdash; Viral Moment &amp; 9:16 TikTok Config</span>
+              <span id="clip-duration-readout" class="badge mono">0.0s clip</span>
+            </h3>
+
+            <div id="moments-container" class="hidden">
+              <div class="rule-label" style="margin-bottom: 6px;">AI-Detected High-Retention Moments (Click to apply)</div>
+              <div id="moments-list" class="moments-grid"></div>
+              <details style="margin-bottom: 12px;">
+                <summary style="cursor: pointer; font-size: 12px; color: var(--text-secondary);">View full word-synced transcript</summary>
+                <div id="transcript-preview" class="brief-text-box" style="margin-top: 6px;"></div>
+              </details>
+            </div>
+
+            <div class="edit-grid">
+              <div class="field-group">
+                <label for="input-start-sec">Start Time (seconds)</label>
+                <input id="input-start-sec" class="input mono" type="number" step="0.1" min="0" value="0" />
+              </div>
+              <div class="field-group">
+                <label for="input-end-sec">End Time (seconds)</label>
+                <input id="input-end-sec" class="input mono" type="number" step="0.1" min="1" value="20" />
+              </div>
+              <div class="field-group">
+                <label for="select-framing">9:16 Vertical Framing</label>
+                <select id="select-framing" class="select">
+                  <option value="blur_stack" selected>16:9 Fit + Blurred Stack (Zero Cropping Loss)</option>
+                  <option value="crop">Center 9:16 Full-Bleed Crop</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="input-watermark">Top Credit / Brand Tag (optional)</label>
+                <input id="input-watermark" class="input" type="text" placeholder="e.g. @brandhandle" />
+              </div>
+              <div class="field-group field-full">
+                <label for="input-hook-text">2-Second Top Safe-Zone Hook Text (burns 0.0s &rarr; 2.6s)</label>
+                <input id="input-hook-text" class="input" type="text" placeholder="e.g. STOP MAKING THIS CLIPPING MISTAKE" />
+              </div>
+            </div>
+
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+              <div class="toggle-group">
+                <label class="chk-label">
+                  <input type="checkbox" id="chk-captions" checked />
+                  Dynamic Word Captions
+                </label>
+                <label class="chk-label">
+                  <input type="checkbox" id="chk-polish" checked />
+                  Originality Contrast Polish
+                </label>
+              </div>
+              <button type="button" id="btn-render-clip" class="btn btn-primary" disabled>Render 1080&times;1920 TikTok Clip &amp; Audit</button>
+            </div>
+
+            <div id="render-status-msg" class="status-banner status-info hidden"></div>
+          </article>
+
+          <article id="render-output-panel" class="panel card-block hidden">
+            <h3 class="card-heading">
+              <span>Step 3 &mdash; Preview, Post Copy &amp; Compliance Audit</span>
+              <span id="compliance-score-badge" class="badge badge-ok mono">0/0 Passed</span>
+            </h3>
+
+            <div class="output-split">
+              <div class="video-shell">
+                <video id="rendered-video-preview" class="video-9-16" controls playsinline></video>
+                <div id="render-spec-line" class="mono" style="font-size: 11px; color: var(--text-secondary); text-align: center;">—</div>
+                <div class="video-actions-stack">
+                  <button type="button" id="btn-share-tiktok" class="btn btn-primary btn-sm">Share to TikTok / Phone</button>
+                  <a id="btn-download-mp4" href="#" download class="btn btn-sm">Save MP4 to Device</a>
+                </div>
+                <div id="share-feedback" style="font-size: 11.5px; color: var(--emerald); text-align: center; min-height: 16px;"></div>
+              </div>
+
+              <div>
+                <div class="rule-label" style="margin-bottom: 6px;">Ready-to-Post TikTok Captions (Select or Edit)</div>
+                <div id="captions-list" class="caption-tabs"></div>
+                <textarea id="textarea-active-caption" class="textarea" rows="4"></textarea>
+                <div style="display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
+                  <button type="button" id="btn-copy-caption" class="btn btn-primary btn-sm">Copy Post Caption</button>
+                  <button type="button" id="btn-reaudit-caption" class="btn btn-sm">Re-Check Copy Compliance</button>
+                  <span id="copy-feedback" style="font-size: 12px; color: var(--emerald); align-self: center;"></span>
+                </div>
+
+                <div class="rule-label" style="margin-top: 14px; margin-bottom: 6px;">Automated Requirement Checklist</div>
+                <div id="compliance-checks" class="compliance-list"></div>
+
+                <div style="margin-top: 12px; padding: 10px 12px; background: var(--bg-canvas); border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);">
+                  <div class="rule-label" style="margin-bottom: 5px;">Submission Reminder</div>
+                  <ol id="submission-steps-list" style="margin: 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary);"></ol>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article id="mobile-export-empty" class="panel card-block mobile-export-empty">
+            <h3 style="margin: 0 0 8px; font-size: 15px;">No clip rendered yet</h3>
+            <p style="margin: 0 0 14px; font-size: 13px; color: var(--text-secondary);">
+              Tap <strong>&#9889; 1-Click Clip</strong> on any campaign footage source to generate your 1080&times;1920 TikTok MP4 and compliant caption.
+            </p>
+            <button type="button" id="btn-mob-back-clip" class="btn btn-primary">Go to 1-Click Clip</button>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
+    <button type="button" id="mob-nav-discover" class="mob-nav-btn active">Discover</button>
+    <button type="button" id="mob-nav-saved" class="mob-nav-btn">Saved</button>
+    <button type="button" id="mob-nav-studio" class="mob-nav-btn" disabled>Clip Studio</button>
+  </nav>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

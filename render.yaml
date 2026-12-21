@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: content-rewards-studio
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATA_DIR
+        value: /tmp/cr_studio_data
+      - key: LOW_MEM_MODE
+        value: "1"

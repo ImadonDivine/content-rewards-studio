@@ -1,0 +1,8 @@
+data/
+__pycache__/
+*.pyc
+.env
+*.db
+*.mp4
+*.wav
+.DS_Store

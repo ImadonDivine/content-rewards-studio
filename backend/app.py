@@ -1,0 +1,743 @@
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .brief_parser import parse_campaign_requirements
+from .campaigns import compute_roi_metrics, fetch_campaign_detail, fetch_live_campaigns
+from .compliance import _clean_campaign_subject, build_compliance_pack
+from .db import (
+    RENDERS_DIR,
+    SOURCES_DIR,
+    cleanup_old_media,
+    get_bookmarked_ids,
+    get_campaign_note,
+    get_render,
+    get_source,
+    init_db,
+    insert_render,
+    list_renders,
+    list_sources,
+    update_source_transcription,
+    upsert_campaign_note,
+)
+from .ingestor import (
+    MediaIngestError,
+    download_gdrive_file,
+    generate_demo_source,
+    ingest_upload,
+    ingest_video_url,
+    list_gdrive_folder,
+    probe_media,
+)
+from .renderer import render_tiktok_clip
+from .source_finder import discover_campaign_sources, join_campaign_with_token
+from .transcriber import transcribe_source_video
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "static"
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+app = FastAPI(title="Content Rewards TikTok Clipping & ROI Studio")
+_detail_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_sources_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+DETAIL_CACHE_TTL = 180.0
+SOURCES_CACHE_TTL = 300.0
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    init_db()
+    cleanup_old_media()
+
+
+async def _get_detail_cached(campaign_id: str, force: bool = False) -> dict[str, Any]:
+    now = time.time()
+    if not force and campaign_id in _detail_cache:
+        ts, data = _detail_cache[campaign_id]
+        if (now - ts) < DETAIL_CACHE_TTL:
+            return data
+    detail = await fetch_campaign_detail(campaign_id)
+    _detail_cache[campaign_id] = (now, detail)
+    return detail
+
+
+def _extract_campaign_uuid(raw: str) -> str:
+    m = UUID_RE.search(raw or "")
+    if not m:
+        raise HTTPException(status_code=400, detail="Invalid Content Rewards campaign ID or URL.")
+    return m.group(0).lower()
+
+
+class NotePayload(BaseModel):
+    custom_brief: str | None = None
+    bookmarked: bool | None = None
+
+
+class DemoSourcePayload(BaseModel):
+    campaign_id: str
+    campaign_title: str = "Content Rewards Campaign"
+    brand: str = "Creator Brand"
+
+
+class UrlSourcePayload(BaseModel):
+    campaign_id: str
+    url: str
+    start_sec: float | None = None
+    end_sec: float | None = None
+
+
+class DriveListPayload(BaseModel):
+    drive_url_or_id: str
+
+
+class DriveDownloadPayload(BaseModel):
+    campaign_id: str
+    file_id_or_url: str
+    display_name: str = ""
+
+
+class TranscribePayload(BaseModel):
+    min_dur: int = 8
+    max_dur: int = 58
+
+
+class RenderPayload(BaseModel):
+    campaign_id: str
+    source_id: str
+    start_sec: float
+    end_sec: float
+    framing: str = "blur_stack"
+    captions_enabled: bool = True
+    hook_text: str = ""
+    watermark_text: str = ""
+    polish_transform: bool = True
+    chosen_caption: str = ""
+
+
+class AutoClipPayload(BaseModel):
+    campaign_id: str
+    source_id: str | None = None
+    url: str | None = None
+    gdrive_file_id: str | None = None
+    display_name: str = ""
+    start_sec: float | None = None
+    end_sec: float | None = None
+    framing: str | None = None
+    captions_enabled: bool = True
+    hook_text: str | None = None
+    watermark_text: str | None = None
+    polish_transform: bool = True
+
+
+class CaptionAuditPayload(BaseModel):
+    caption_text: str
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/campaigns")
+async def get_campaigns(
+    platform: str = Query(default="tiktok"),
+    sort: str = Query(default="roi_desc"),
+    min_rate: float = Query(default=0.0, ge=0.0),
+    min_budget: float = Query(default=0.0, ge=0.0),
+    min_acceptance: float = Query(default=0.0, ge=0.0),
+    no_app: bool = Query(default=False),
+    hide_geo: bool = Query(default=False),
+    new_account_only: bool = Query(default=False),
+    bookmarked_only: bool = Query(default=False),
+    search: str = Query(default=""),
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    raw_cards = await fetch_live_campaigns(force_refresh=refresh)
+    bookmarked_ids = get_bookmarked_ids()
+
+    target_plat = platform.lower().strip()
+    scored_all = [compute_roi_metrics(c, target_platform=target_plat) for c in raw_cards]
+
+    # Market summary across active campaigns matching platform
+    platform_pool = [
+        c
+        for c in scored_all
+        if (target_plat == "all" or target_plat in (c.get("platforms") or []))
+        and c["budget_remaining_usd"] >= 50
+        and c["progress_pct"] < 98
+    ]
+
+    filtered: list[dict[str, Any]] = []
+    q = search.strip().lower()
+    for c in platform_pool:
+        c["bookmarked"] = c["id"] in bookmarked_ids
+        if min_rate > 0 and c["rate_per_1k_usd"] < min_rate:
+            continue
+        if min_budget > 0 and c["budget_remaining_usd"] < min_budget:
+            continue
+        if min_acceptance > 0 and float(c.get("acceptance_score") or 0.0) < min_acceptance:
+            continue
+        if no_app and c["requires_application"]:
+            continue
+        if hide_geo and c["geo_restricted_hint"]:
+            continue
+        if new_account_only and not bool(c.get("new_account_friendly", False)):
+            continue
+        if bookmarked_only and not c["bookmarked"]:
+            continue
+        if q:
+            hay = f"{c['title']} {c['brand']} {c['category']} {c['description']}".lower()
+            if q not in hay:
+                continue
+        filtered.append(c)
+
+    if sort == "rate_desc":
+        filtered.sort(key=lambda x: (x["rate_per_1k_usd"], x["roi_score"]), reverse=True)
+    elif sort == "budget_desc":
+        filtered.sort(key=lambda x: (x["budget_remaining_usd"], x["roi_score"]), reverse=True)
+    elif sort == "low_comp":
+        filtered.sort(key=lambda x: (x["budget_per_creator_usd"], x["roi_score"]), reverse=True)
+    elif sort == "newest":
+        filtered.sort(key=lambda x: (x["launched_at_ms"], x["roi_score"]), reverse=True)
+    elif sort == "acceptance_desc":
+        filtered.sort(
+            key=lambda x: (
+                float(x.get("acceptance_score") or 0.0),
+                float(x.get("approved_per_creator") or 0.0),
+                x["roi_score"],
+            ),
+            reverse=True,
+        )
+    elif sort == "raw_roi_desc":
+        filtered.sort(
+            key=lambda x: (
+                float(x["raw_roi_score"]) if x.get("raw_roi_score") is not None else x["roi_score"],
+                x["rate_per_1k_usd"],
+            ),
+            reverse=True,
+        )
+    else:
+        filtered.sort(
+            key=lambda x: (x["roi_score"], float(x.get("acceptance_score") or 0.0), x["rate_per_1k_usd"]),
+            reverse=True,
+        )
+
+    max_rate = max((c["rate_per_1k_usd"] for c in platform_pool), default=0.0)
+    total_rem_budget = round(sum(c["budget_remaining_usd"] for c in platform_pool), 2)
+    new_account_ready_count = sum(1 for c in platform_pool if c.get("new_account_friendly"))
+    avg_acceptance_score = (
+        round(sum(float(c.get("acceptance_score") or 0.0) for c in platform_pool) / len(platform_pool), 1)
+        if platform_pool
+        else 0.0
+    )
+
+    return {
+        "stats": {
+            "total_scraped": len(raw_cards),
+            "active_platform_count": len(platform_pool),
+            "filtered_count": len(filtered),
+            "highest_rate_usd": round(max_rate, 2),
+            "total_remaining_budget_usd": total_rem_budget,
+            "new_account_ready_count": new_account_ready_count,
+            "avg_acceptance_score": avg_acceptance_score,
+        },
+        "campaigns": filtered,
+    }
+
+
+def _merge_brief_text(detail: dict[str, Any], note: dict[str, Any]) -> str:
+    return "\n".join(
+        part
+        for part in [
+            str(note.get("custom_brief") or "").strip(),
+            str(detail.get("unlocked_requirements_text") or "").strip(),
+        ]
+        if part
+    )
+
+
+@app.get("/api/campaigns/{campaign_id}/discover-sources")
+async def get_campaign_discovered_sources(
+    campaign_id: str,
+    q: str = Query(default=""),
+    refresh: bool = Query(default=False),
+) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(campaign_id)
+    query_clean = q.strip()
+    now = time.time()
+    if not refresh and not query_clean and cid in _sources_cache:
+        ts, cached = _sources_cache[cid]
+        if (now - ts) < SOURCES_CACHE_TTL:
+            return cached
+
+    try:
+        detail = await _get_detail_cached(cid, force=refresh)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    note = get_campaign_note(cid)
+    requirements = parse_campaign_requirements(detail, custom_brief=_merge_brief_text(detail, note))
+    discovered = await discover_campaign_sources(detail, requirements, custom_query=query_clean)
+    if not query_clean:
+        _sources_cache[cid] = (now, discovered)
+    return discovered
+
+
+@app.post("/api/campaigns/{campaign_id}/join-unlock")
+async def join_and_unlock_campaign(campaign_id: str) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(campaign_id)
+    try:
+        await join_campaign_with_token(cid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    _detail_cache.pop(cid, None)
+    _sources_cache.pop(cid, None)
+    detail = await _get_detail_cached(cid, force=True)
+    note = get_campaign_note(cid)
+    requirements = parse_campaign_requirements(detail, custom_brief=_merge_brief_text(detail, note))
+    discovered = await discover_campaign_sources(detail, requirements)
+    _sources_cache[cid] = (time.time(), discovered)
+    return {
+        "detail": detail,
+        "requirements": requirements,
+        "discovered": discovered,
+    }
+
+
+@app.get("/api/campaigns/{campaign_ref:path}")
+async def get_campaign_detail(campaign_ref: str, refresh: bool = Query(default=False)) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(campaign_ref)
+    try:
+        detail = await _get_detail_cached(cid, force=refresh)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    note = get_campaign_note(cid)
+    requirements = parse_campaign_requirements(detail, custom_brief=_merge_brief_text(detail, note))
+    return {
+        "detail": detail,
+        "note": note,
+        "requirements": requirements,
+        "sources": list_sources(cid),
+        "renders": list_renders(cid),
+    }
+
+
+@app.post("/api/campaigns/{campaign_id}/note")
+async def save_campaign_note(campaign_id: str, payload: NotePayload) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(campaign_id)
+    note = upsert_campaign_note(cid, custom_brief=payload.custom_brief, bookmarked=payload.bookmarked)
+    _sources_cache.pop(cid, None)
+    try:
+        detail = await _get_detail_cached(cid)
+        requirements = parse_campaign_requirements(detail, custom_brief=_merge_brief_text(detail, note))
+    except Exception:
+        requirements = None
+    return {"note": note, "requirements": requirements}
+
+
+@app.post("/api/sources/demo")
+async def create_demo_source(payload: DemoSourcePayload) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(payload.campaign_id)
+    try:
+        src = await asyncio.to_thread(generate_demo_source, cid, payload.campaign_title, payload.brand)
+        return {"source": src}
+    except MediaIngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/sources/upload")
+async def upload_source(
+    campaign_id: str = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(campaign_id)
+    try:
+        src = await asyncio.to_thread(ingest_upload, file.file, file.filename or "upload.mp4", cid)
+        return {"source": src}
+    except MediaIngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/sources/url")
+async def import_video_url(payload: UrlSourcePayload) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(payload.campaign_id)
+    try:
+        src = await asyncio.to_thread(
+            ingest_video_url,
+            payload.url,
+            cid,
+            payload.start_sec,
+            payload.end_sec,
+        )
+        return {"source": src}
+    except MediaIngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/sources/gdrive/list")
+async def gdrive_list(payload: DriveListPayload) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(list_gdrive_folder, payload.drive_url_or_id)
+    except MediaIngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/sources/gdrive/download")
+async def gdrive_download(payload: DriveDownloadPayload) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(payload.campaign_id)
+    try:
+        src = await asyncio.to_thread(
+            download_gdrive_file,
+            payload.file_id_or_url,
+            cid,
+            payload.display_name,
+        )
+        return {"source": src}
+    except MediaIngestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/sources/{source_id}/transcribe")
+async def transcribe_source(source_id: str, payload: TranscribePayload | None = None) -> dict[str, Any]:
+    src = get_source(source_id)
+    if not src:
+        raise HTTPException(status_code=404, detail="Source video not found.")
+    min_dur = payload.min_dur if payload else 8
+    max_dur = payload.max_dur if payload else 58
+    default_hook = "WATCH THIS MOMENT"
+    if src.get("campaign_id"):
+        try:
+            detail = await _get_detail_cached(str(src["campaign_id"]))
+            default_hook = _build_campaign_default_hook(detail)
+        except Exception:
+            pass
+    try:
+        transcript, moments = await asyncio.to_thread(
+            transcribe_source_video,
+            src["filepath"],
+            float(src["duration_sec"]),
+            min_dur,
+            max_dur,
+            default_hook,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}") from exc
+
+    updated = update_source_transcription(source_id, transcript, moments)
+    return {"source": updated}
+
+
+@app.post("/api/renders")
+async def create_render(payload: RenderPayload) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(payload.campaign_id)
+    src = get_source(payload.source_id)
+    if not src:
+        raise HTTPException(status_code=404, detail="Source video not found.")
+    if payload.end_sec <= payload.start_sec:
+        raise HTTPException(status_code=400, detail="End time must be greater than start time.")
+    await asyncio.to_thread(cleanup_old_media)
+
+    detail = await _get_detail_cached(cid)
+    note = get_campaign_note(cid)
+    parsed_rules = parse_campaign_requirements(detail, custom_brief=note["custom_brief"])
+
+    words = (src.get("transcript") or {}).get("words") or []
+    excerpt_words = [
+        w["word"]
+        for w in words
+        if float(w.get("end", 0)) >= payload.start_sec and float(w.get("start", 0)) <= payload.end_sec
+    ]
+    excerpt = " ".join(excerpt_words).strip()
+
+    try:
+        render_out = await asyncio.to_thread(
+            render_tiktok_clip,
+            src["filepath"],
+            src,
+            words,
+            payload.start_sec,
+            payload.end_sec,
+            payload.framing,
+            payload.captions_enabled,
+            payload.hook_text,
+            payload.watermark_text,
+            payload.polish_transform,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Video rendering failed: {exc}") from exc
+
+    compliance = build_compliance_pack(
+        detail=detail,
+        parsed_rules=parsed_rules,
+        render_probe=render_out["probe"],
+        hook_text=payload.hook_text,
+        captions_enabled=payload.captions_enabled,
+        chosen_caption=payload.chosen_caption,
+        excerpt=excerpt,
+    )
+
+    saved = insert_render(
+        render_id=render_out["render_id"],
+        campaign_id=cid,
+        source_id=src["id"],
+        filepath=render_out["filepath"],
+        url_path=render_out["url_path"],
+        start_sec=payload.start_sec,
+        end_sec=payload.end_sec,
+        duration_sec=render_out["probe"]["duration_sec"],
+        framing=payload.framing,
+        hook_text=payload.hook_text,
+        watermark_text=payload.watermark_text,
+        caption_text=compliance["active_caption"],
+        compliance=compliance,
+    )
+    return {"render": saved}
+
+
+def _build_campaign_default_hook(detail: dict[str, Any]) -> str:
+    clean_subj = _clean_campaign_subject(str(detail.get("brand") or ""), str(detail.get("name") or ""))
+    if not clean_subj:
+        return "WATCH THIS MOMENT"
+    hook = f"WAIT FOR {clean_subj.upper()}"
+    if len(hook) <= 42:
+        return hook
+    return hook[:42].rsplit(" ", 1)[0].strip() or hook[:42]
+
+
+@app.post("/api/auto-clip")
+async def auto_clip(payload: AutoClipPayload) -> dict[str, Any]:
+    cid = _extract_campaign_uuid(payload.campaign_id)
+    await asyncio.to_thread(cleanup_old_media)
+    detail = await _get_detail_cached(cid)
+    note = get_campaign_note(cid)
+    parsed_rules = parse_campaign_requirements(detail, custom_brief=note["custom_brief"])
+
+    dur_bounds = parsed_rules.get("duration_bounds_sec") or {"min": 8, "max": 58}
+    min_dur = int(dur_bounds.get("min", 8))
+    max_dur = int(dur_bounds.get("max", 58))
+
+    if payload.source_id:
+        src = get_source(payload.source_id)
+        if not src:
+            raise HTTPException(status_code=404, detail="Source video not found.")
+    elif payload.gdrive_file_id:
+        try:
+            src = await asyncio.to_thread(
+                download_gdrive_file,
+                payload.gdrive_file_id,
+                cid,
+                payload.display_name,
+            )
+        except MediaIngestError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    elif payload.url:
+        try:
+            src = await asyncio.to_thread(
+                ingest_video_url,
+                payload.url,
+                cid,
+                payload.start_sec,
+                payload.end_sec,
+            )
+        except MediaIngestError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide source_id, url, or gdrive_file_id for 1-click auto-clipping.",
+        )
+
+    default_hook = _build_campaign_default_hook(detail)
+    if not src.get("transcript") or not src.get("moments"):
+        try:
+            transcript, moments = await asyncio.to_thread(
+                transcribe_source_video,
+                src["filepath"],
+                float(src["duration_sec"]),
+                min_dur,
+                max_dur,
+                default_hook,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Auto-transcription failed: {exc}") from exc
+        src = update_source_transcription(src["id"], transcript, moments)
+
+    moments = src.get("moments") or []
+    best = moments[0] if moments else None
+    src_dur = max(1.0, float(src.get("duration_sec") or 10.0))
+
+    if best:
+        clip_start = float(best.get("start_sec") or 0.0)
+        clip_end = float(best.get("end_sec") or min(src_dur, float(max_dur)))
+    else:
+        clip_start, clip_end = 0.0, min(src_dur, float(max_dur))
+
+    clip_start = max(0.0, clip_start)
+    clip_end = min(src_dur, clip_end)
+    if clip_end <= clip_start:
+        clip_start, clip_end = 0.0, min(src_dur, float(max_dur))
+    if (clip_end - clip_start) < float(min_dur) and src_dur >= float(min_dur):
+        if clip_start + float(min_dur) <= src_dur:
+            clip_end = round(clip_start + float(min_dur), 2)
+        else:
+            clip_start = 0.0
+            clip_end = round(min(src_dur, float(max_dur)), 2)
+
+    src_w = int(src.get("width") or 0)
+    src_h = int(src.get("height") or 0)
+    framing = payload.framing or ("crop" if (src_h > src_w > 0) else "blur_stack")
+
+    hook_text = (
+        payload.hook_text
+        if payload.hook_text is not None
+        else str((best or {}).get("hook_suggestion") or default_hook)
+    ).strip() or default_hook
+    clean_subj = _clean_campaign_subject(str(detail.get("brand") or ""), str(detail.get("name") or ""))
+    rec_mentions = parsed_rules.get("recommended_mentions") or []
+    default_wm = clean_subj[:26].strip() or (str(rec_mentions[0]) if rec_mentions else "")
+    watermark_text = (payload.watermark_text if payload.watermark_text is not None else default_wm).strip()
+
+    words = (src.get("transcript") or {}).get("words") or []
+    excerpt_words = [
+        w["word"]
+        for w in words
+        if float(w.get("end", 0)) >= clip_start and float(w.get("start", 0)) <= clip_end
+    ]
+    excerpt = " ".join(excerpt_words).strip() or str((best or {}).get("transcript_excerpt") or "").strip()
+
+    try:
+        render_out = await asyncio.to_thread(
+            render_tiktok_clip,
+            src["filepath"],
+            src,
+            words,
+            clip_start,
+            clip_end,
+            framing,
+            payload.captions_enabled,
+            hook_text,
+            watermark_text,
+            payload.polish_transform,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"1-click video rendering failed: {exc}") from exc
+
+    compliance = build_compliance_pack(
+        detail=detail,
+        parsed_rules=parsed_rules,
+        render_probe=render_out["probe"],
+        hook_text=hook_text,
+        captions_enabled=payload.captions_enabled,
+        chosen_caption="",
+        excerpt=excerpt,
+    )
+
+    saved = insert_render(
+        render_id=render_out["render_id"],
+        campaign_id=cid,
+        source_id=src["id"],
+        filepath=render_out["filepath"],
+        url_path=render_out["url_path"],
+        start_sec=clip_start,
+        end_sec=clip_end,
+        duration_sec=render_out["probe"]["duration_sec"],
+        framing=framing,
+        hook_text=hook_text,
+        watermark_text=watermark_text,
+        caption_text=compliance["active_caption"],
+        compliance=compliance,
+    )
+    return {"source": src, "render": saved}
+
+
+@app.post("/api/renders/{render_id}/audit-caption")
+async def audit_render_caption(render_id: str, payload: CaptionAuditPayload) -> dict[str, Any]:
+    ren = get_render(render_id)
+    if not ren:
+        raise HTTPException(status_code=404, detail="Rendered clip not found.")
+    detail = await _get_detail_cached(ren["campaign_id"])
+    note = get_campaign_note(ren["campaign_id"])
+    parsed_rules = parse_campaign_requirements(detail, custom_brief=note["custom_brief"])
+    probe = await asyncio.to_thread(probe_media, ren["filepath"])
+    compliance = build_compliance_pack(
+        detail=detail,
+        parsed_rules=parsed_rules,
+        render_probe=probe,
+        hook_text=ren["hook_text"],
+        captions_enabled=True,
+        chosen_caption=payload.caption_text,
+    )
+    return {"compliance": compliance}
+
+
+@app.get("/api/renders/{render_id}/download")
+def download_render_mp4(render_id: str) -> FileResponse:
+    ren = get_render(render_id)
+    if not ren:
+        raise HTTPException(status_code=404, detail="Rendered clip not found.")
+    fpath = Path(ren["filepath"])
+    if not fpath.is_file():
+        raise HTTPException(status_code=404, detail="Rendered video file is no longer cached on disk.")
+    return FileResponse(
+        str(fpath),
+        media_type="video/mp4",
+        filename=f"tiktok_{ren['id']}.mp4",
+    )
+
+
+@app.get("/healthz")
+def healthz() -> dict[str, str]:
+    return {"status": "ok", "service": "content-rewards-studio"}
+
+
+@app.get("/manifest.webmanifest")
+def serve_manifest() -> FileResponse:
+    return FileResponse(
+        str(STATIC_DIR / "manifest.webmanifest"),
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/sw.js")
+def serve_sw() -> FileResponse:
+    return FileResponse(
+        str(STATIC_DIR / "sw.js"),
+        media_type="application/javascript",
+        headers={
+            "Service-Worker-Allowed": "/",
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+# Ensure folders exist before StaticFiles mount
+SOURCES_DIR.mkdir(parents=True, exist_ok=True)
+RENDERS_DIR.mkdir(parents=True, exist_ok=True)
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+app.mount("/media/sources", StaticFiles(directory=str(SOURCES_DIR)), name="media_sources")
+app.mount("/media/renders", StaticFiles(directory=str(RENDERS_DIR)), name="media_renders")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
