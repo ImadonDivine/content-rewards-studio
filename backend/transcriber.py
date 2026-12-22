@@ -204,10 +204,66 @@ def transcribe_source_video(
         ]
         res = subprocess.run(ff_cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0 or not tmp_wav.exists():
+            err_low = (res.stderr or "").lower()
+            no_audio_tokens = (
+                "does not contain any stream",
+                "matches no streams",
+                "output file #0 does not contain any stream",
+                "no audio",
+            )
+            if any(tok in err_low for tok in no_audio_tokens):
+                empty_transcript = {
+                    "language": "en",
+                    "full_text": "",
+                    "segments": [],
+                    "words": [],
+                }
+                moments = suggest_clip_moments(
+                    [],
+                    [],
+                    total_duration,
+                    min_dur=min_dur,
+                    max_dur=max_dur,
+                    default_hook=default_hook,
+                )
+                return empty_transcript, moments
             raise RuntimeError(f"Audio extraction failed: {res.stderr[-300:]}")
+
+        if tmp_wav.stat().st_size <= 44:
+            empty_transcript = {
+                "language": "en",
+                "full_text": "",
+                "segments": [],
+                "words": [],
+            }
+            moments = suggest_clip_moments(
+                [],
+                [],
+                total_duration,
+                min_dur=min_dur,
+                max_dur=max_dur,
+                default_hook=default_hook,
+            )
+            return empty_transcript, moments
 
         with wave.open(str(tmp_wav), "rb") as wf:
             raw_frames = wf.readframes(wf.getnframes())
+        if not raw_frames:
+            empty_transcript = {
+                "language": "en",
+                "full_text": "",
+                "segments": [],
+                "words": [],
+            }
+            moments = suggest_clip_moments(
+                [],
+                [],
+                total_duration,
+                min_dur=min_dur,
+                max_dur=max_dur,
+                default_hook=default_hook,
+            )
+            return empty_transcript, moments
         audio_np = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
         del raw_frames
 

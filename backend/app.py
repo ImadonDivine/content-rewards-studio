@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from pathlib import Path
@@ -47,6 +48,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 QUICK_CLIP_ID = "quick-clip"
+APP_VERSION = "2026.12.22-r2"
+logger = logging.getLogger("cr_studio")
 
 app = FastAPI(title="Content Rewards TikTok Clipping & ROI Studio")
 _detail_cache: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -213,7 +216,7 @@ class CaptionAuditPayload(BaseModel):
 
 @app.get("/api/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    return {"status": "ok", "version": APP_VERSION}
 
 
 @app.get("/api/campaigns")
@@ -439,6 +442,9 @@ async def create_demo_source(payload: DemoSourcePayload) -> dict[str, Any]:
         return {"source": src}
     except MediaIngestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error generating demo source")
+        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
 
 
 @app.post("/api/sources/upload")
@@ -452,6 +458,9 @@ async def upload_source(
         return {"source": src}
     except MediaIngestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error uploading source")
+        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
 
 
 @app.post("/api/sources/url")
@@ -468,6 +477,9 @@ async def import_video_url(payload: UrlSourcePayload) -> dict[str, Any]:
         return {"source": src}
     except MediaIngestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error importing URL %s", payload.url)
+        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
 
 
 @app.post("/api/sources/gdrive/list")
@@ -476,6 +488,9 @@ async def gdrive_list(payload: DriveListPayload) -> dict[str, Any]:
         return await asyncio.to_thread(list_gdrive_folder, payload.drive_url_or_id)
     except MediaIngestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error listing Google Drive %s", payload.drive_url_or_id)
+        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
 
 
 @app.post("/api/sources/gdrive/download")
@@ -491,6 +506,9 @@ async def gdrive_download(payload: DriveDownloadPayload) -> dict[str, Any]:
         return {"source": src}
     except MediaIngestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error downloading Google Drive %s", payload.file_id_or_url)
+        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
 
 
 @app.post("/api/sources/{source_id}/transcribe")
@@ -742,6 +760,9 @@ async def auto_clip(payload: AutoClipPayload) -> dict[str, Any]:
             )
         except MediaIngestError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error auto-clipping Drive %s", payload.gdrive_file_id)
+            raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
     elif payload.url:
         try:
             src = await asyncio.to_thread(
@@ -753,6 +774,9 @@ async def auto_clip(payload: AutoClipPayload) -> dict[str, Any]:
             )
         except MediaIngestError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error auto-clipping URL %s", payload.url)
+            raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
     else:
         raise HTTPException(
             status_code=400,
@@ -786,6 +810,9 @@ async def resolve_link(payload: ResolveLinkPayload) -> dict[str, Any]:
         )
     except MediaIngestError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Unexpected error resolving reference link")
+        raise HTTPException(status_code=502, detail=f"Source fetch failed: {exc}") from exc
 
     detail = await _get_detail_cached(cid)
     note = get_campaign_note(cid)
@@ -821,9 +848,10 @@ async def resolve_link(payload: ResolveLinkPayload) -> dict[str, Any]:
                 top = cloud_cands[0]
                 try:
                     if top.get("source_kind") == "gdrive_file" and top.get("gdrive_file_id"):
+                        gdrive_ref = str(top.get("url") or top["gdrive_file_id"])
                         src = await asyncio.to_thread(
                             download_gdrive_file,
-                            str(top["gdrive_file_id"]),
+                            gdrive_ref,
                             cid,
                             str(top.get("title") or ""),
                         )
@@ -839,6 +867,9 @@ async def resolve_link(payload: ResolveLinkPayload) -> dict[str, Any]:
                     mode = "imported"
                 except MediaIngestError as exc:
                     message = str(exc)
+                except Exception as exc:
+                    logger.exception("Unexpected error auto-clipping resolved candidate")
+                    message = f"Source fetch failed: {exc}"
 
         if src:
             src, rendered = await _run_auto_clip_for_source(
@@ -920,7 +951,7 @@ def pwa_share_target(
 
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
-    return {"status": "ok", "service": "content-rewards-studio"}
+    return {"status": "ok", "service": "content-rewards-studio", "version": APP_VERSION}
 
 
 @app.get("/manifest.webmanifest")
@@ -956,4 +987,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 @app.get("/")
 def serve_index() -> FileResponse:
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    return FileResponse(
+        str(STATIC_DIR / "index.html"),
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )

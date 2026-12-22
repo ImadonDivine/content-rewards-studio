@@ -11,7 +11,7 @@ import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 
@@ -42,6 +42,10 @@ class MediaIngestError(RuntimeError):
 
 class _GDriveRestrictedError(MediaIngestError):
     """Raised when a Google Drive file or folder requires login/permission."""
+
+
+class _HtmlInsteadOfMediaError(MediaIngestError):
+    """Raised when a direct media URL serves an HTML/text page instead of video bytes."""
 
 
 def _has_gdrive_cli() -> bool:
@@ -114,6 +118,18 @@ def _extract_filename_from_cd(content_disposition: str) -> str:
     return ""
 
 
+def _extract_gdrive_resource_key(url_or_id: str) -> str:
+    raw = (url_or_id or "").strip()
+    if "?" not in raw and "&" not in raw:
+        return ""
+    parsed = urlparse(raw)
+    qs = parse_qs(parsed.query)
+    for k, vals in qs.items():
+        if k.lower() == "resourcekey" and vals and vals[0].strip():
+            return vals[0].strip()
+    return ""
+
+
 def _parse_gdrive_confirm_form(body: str, base_url: str) -> str | None:
     form_m = re.search(r'<form[^>]*id=["\']download-form["\'][^>]*>(.*?)</form>', body, re.I | re.S)
     if not form_m:
@@ -166,14 +182,43 @@ def _is_gdrive_restricted_response(final_url: str, status_code: int, snippet: st
     return False
 
 
-def _normalize_dropbox_url(url: str) -> str:
-    parsed = urlparse(url.strip())
+def _is_dropbox_file_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
     host = (parsed.hostname or "").lower()
-    if host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path):
+    if not host.endswith("dropbox.com"):
+        return False
+    path = parsed.path or ""
+    low_path = path.lower()
+    if "/s/" in low_path or "/scl/fi/" in low_path or "/e/scl/fi/" in low_path:
+        return True
+    if "/scl/fo/" in low_path and Path(low_path).suffix in VIDEO_EXTS:
+        return True
+    if "/sh/" in low_path:
+        qs = parse_qs(parsed.query)
+        for pv in qs.get("preview") or []:
+            if Path(pv.lower()).suffix in VIDEO_EXTS:
+                return True
+    return False
+
+
+def _is_dropbox_folder_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    if not host.endswith("dropbox.com"):
+        return False
+    low_path = (parsed.path or "").lower()
+    return ("/scl/fo/" in low_path or "/sh/" in low_path) and not _is_dropbox_file_url(url)
+
+
+def _normalize_dropbox_url(url: str) -> str:
+    clean = (url or "").strip()
+    if _is_dropbox_file_url(clean):
+        parsed = urlparse(clean)
         qs = parse_qs(parsed.query, keep_blank_values=True)
+        qs.pop("raw", None)
         qs["dl"] = ["1"]
         return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
-    return url.strip()
+    return clean
 
 
 def probe_media(filepath: str | Path) -> dict[str, Any]:
@@ -269,14 +314,20 @@ def extract_gdrive_id(drive_url_or_id: str) -> tuple[str, str]:
     raise MediaIngestError("Could not extract a Google Drive folder or file ID from that link.")
 
 
-def _list_gdrive_folder_http(folder_id: str) -> dict[str, Any]:
-    url = f"https://drive.google.com/embeddedfolderview?id={folder_id}#list"
-    with httpx.Client(
-        timeout=20.0,
-        follow_redirects=True,
-        headers={"User-Agent": BROWSER_UA},
-    ) as client:
-        resp = client.get(url)
+def _list_gdrive_folder_http(folder_id: str, resource_key: str = "") -> dict[str, Any]:
+    url = f"https://drive.google.com/embeddedfolderview?id={folder_id}"
+    if resource_key:
+        url += f"&resourcekey={quote(resource_key)}"
+    url += "#list"
+    try:
+        with httpx.Client(
+            timeout=20.0,
+            follow_redirects=True,
+            headers={"User-Agent": BROWSER_UA},
+        ) as client:
+            resp = client.get(url)
+    except (httpx.HTTPError, OSError) as exc:
+        raise MediaIngestError(f"Could not reach Google Drive folder: {exc}") from exc
 
     body = resp.text or ""
     if _is_gdrive_restricted_response(str(resp.url), resp.status_code, body[:4000]):
@@ -335,28 +386,33 @@ def _list_gdrive_folder_http(folder_id: str) -> dict[str, Any]:
     }
 
 
-def _probe_gdrive_file_http(file_id: str) -> dict[str, Any]:
+def _probe_gdrive_file_http(file_id: str, resource_key: str = "") -> dict[str, Any]:
     url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
-    with httpx.Client(
-        timeout=20.0,
-        follow_redirects=True,
-        headers={"User-Agent": BROWSER_UA},
-    ) as client:
-        with client.stream("GET", url) as resp:
-            final_url = str(resp.url)
-            status = resp.status_code
-            ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-            cd = resp.headers.get("content-disposition") or ""
-            cl = resp.headers.get("content-length") or ""
-            name = _extract_filename_from_cd(cd)
-            snippet = ""
-            if ct == "text/html" or status >= 400:
-                buf = bytearray()
-                for chunk in resp.iter_bytes(chunk_size=16384):
-                    buf.extend(chunk)
-                    if len(buf) >= 65536:
-                        break
-                snippet = buf.decode("utf-8", errors="ignore")
+    if resource_key:
+        url += f"&resourcekey={quote(resource_key)}"
+    try:
+        with httpx.Client(
+            timeout=20.0,
+            follow_redirects=True,
+            headers={"User-Agent": BROWSER_UA},
+        ) as client:
+            with client.stream("GET", url) as resp:
+                final_url = str(resp.url)
+                status = resp.status_code
+                ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                cd = resp.headers.get("content-disposition") or ""
+                cl = resp.headers.get("content-length") or ""
+                name = _extract_filename_from_cd(cd)
+                snippet = ""
+                if ct == "text/html" or status >= 400:
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(chunk_size=16384):
+                        buf.extend(chunk)
+                        if len(buf) >= 65536:
+                            break
+                    snippet = buf.decode("utf-8", errors="ignore")
+    except (httpx.HTTPError, OSError) as exc:
+        raise MediaIngestError(f"Could not reach Google Drive file: {exc}") from exc
 
     if _is_gdrive_restricted_response(final_url, status, snippet):
         raise _GDriveRestrictedError(
@@ -379,13 +435,16 @@ def _probe_gdrive_file_http(file_id: str) -> dict[str, Any]:
         or (ct in ("application/octet-stream", "text/html", "") and (ext in VIDEO_EXTS or ext == ""))
     )
     size_int = int(cl) if cl.isdigit() else 0
+    file_url = f"https://drive.google.com/file/d/{file_id}/view"
+    if resource_key:
+        file_url += f"?resourcekey={quote(resource_key)}"
     return {
         "id": file_id,
         "name": name,
         "mimeType": ct or ("video/mp4" if is_video else "application/octet-stream"),
         "size": size_int,
         "thumbnail": "",
-        "url": f"https://drive.google.com/file/d/{file_id}/view",
+        "url": file_url,
         "is_folder": False,
         "is_video": is_video,
     }
@@ -393,10 +452,11 @@ def _probe_gdrive_file_http(file_id: str) -> dict[str, Any]:
 
 def list_gdrive_folder(drive_url_or_id: str) -> dict[str, Any]:
     kind, drive_id = extract_gdrive_id(drive_url_or_id)
+    resource_key = _extract_gdrive_resource_key(drive_url_or_id)
 
     if kind in ("folder", "unknown"):
         try:
-            return _list_gdrive_folder_http(drive_id)
+            return _list_gdrive_folder_http(drive_id, resource_key=resource_key)
         except _GDriveRestrictedError as exc:
             if _has_gdrive_cli():
                 return _list_gdrive_folder_cli(kind, drive_id)
@@ -412,7 +472,7 @@ def list_gdrive_folder(drive_url_or_id: str) -> dict[str, Any]:
             # For "unknown", fall through to file probe below
 
     try:
-        item = _probe_gdrive_file_http(drive_id)
+        item = _probe_gdrive_file_http(drive_id, resource_key=resource_key)
         return {"kind": "file", "folder_id": drive_id, "title": item["name"], "items": [item]}
     except _GDriveRestrictedError as exc:
         if _has_gdrive_cli():
@@ -420,29 +480,34 @@ def list_gdrive_folder(drive_url_or_id: str) -> dict[str, Any]:
         raise MediaIngestError(str(exc)) from exc
     except MediaIngestError:
         if _has_gdrive_cli():
-            return _list_gdrive_folder_cli(kind, drive_id)
+            try:
+                return _list_gdrive_folder_cli(kind, drive_id)
+            except Exception:
+                pass
         raise
 
 
 def _list_gdrive_folder_cli(kind: str, drive_id: str) -> dict[str, Any]:
-    if kind == "file":
-        cmd_info = [GDRIVE_BIN, "readonly", "info", drive_id, "--json"]
-        res = subprocess.run(cmd_info, capture_output=True, text=True, timeout=25)
-        if res.returncode != 0:
-            raise MediaIngestError(f"gdrive readonly info failed: {res.stderr.strip() or res.stdout.strip()}")
-        info = json.loads(res.stdout)
-        return {"kind": "file", "folder_id": drive_id, "items": [info]}
-
-    cmd = [GDRIVE_BIN, "readonly", "ls", drive_id, "--max", "50", "--json"]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if res.returncode != 0:
-        err = res.stderr.strip() or res.stdout.strip()
-        raise MediaIngestError(f"Could not list Google Drive folder ({drive_id}): {err}")
-
     try:
+        if kind == "file":
+            cmd_info = [GDRIVE_BIN, "readonly", "info", drive_id, "--json"]
+            res = subprocess.run(cmd_info, capture_output=True, text=True, timeout=25)
+            if res.returncode != 0:
+                raise MediaIngestError(f"gdrive readonly info failed: {res.stderr.strip() or res.stdout.strip()}")
+            info = json.loads(res.stdout)
+            return {"kind": "file", "folder_id": drive_id, "items": [info]}
+
+        cmd = [GDRIVE_BIN, "readonly", "ls", drive_id, "--max", "50", "--json"]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if res.returncode != 0:
+            err = res.stderr.strip() or res.stdout.strip()
+            raise MediaIngestError(f"Could not list Google Drive folder ({drive_id}): {err}")
+
         parsed = json.loads(res.stdout or "[]")
-    except Exception as exc:
-        raise MediaIngestError(f"Unexpected output from gdrive readonly ls: {exc}") from exc
+    except MediaIngestError:
+        raise
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        raise MediaIngestError(f"Could not list Google Drive folder ({drive_id}): {exc}") from exc
 
     items = parsed if isinstance(parsed, list) else parsed.get("files", [])
     normalized: list[dict[str, Any]] = []
@@ -468,103 +533,134 @@ def _list_gdrive_folder_cli(kind: str, drive_id: str) -> dict[str, Any]:
     return {"kind": "folder", "folder_id": drive_id, "items": normalized}
 
 
-def _stream_gdrive_download_http(file_id: str, dest_dir: Path, source_id: str, display_name: str) -> tuple[Path, str]:
+def _stream_gdrive_download_http(
+    file_id: str,
+    dest_dir: Path,
+    source_id: str,
+    display_name: str,
+    resource_key: str = "",
+) -> tuple[Path, str]:
     initial_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    if resource_key:
+        initial_url += f"&resourcekey={quote(resource_key)}"
     target_url = initial_url
-    with httpx.Client(
-        timeout=180.0,
-        follow_redirects=True,
-        headers={"User-Agent": BROWSER_UA},
-    ) as client:
-        for attempt in range(2):
-            with client.stream("GET", target_url) as resp:
-                final_url = str(resp.url)
-                ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-                cd = resp.headers.get("content-disposition") or ""
-                cl = resp.headers.get("content-length") or ""
-                if cl.isdigit() and int(cl) > _MAX_DOWNLOAD_BYTES:
-                    max_mb = _MAX_DOWNLOAD_BYTES // (1024 * 1024)
-                    raise MediaIngestError(
-                        f"Google Drive file is {int(cl) // (1024 * 1024)} MB, exceeding the {max_mb} MB server limit."
-                    )
+    try:
+        with httpx.Client(
+            timeout=180.0,
+            follow_redirects=True,
+            headers={"User-Agent": BROWSER_UA},
+        ) as client:
+            for attempt in range(2):
+                with client.stream("GET", target_url) as resp:
+                    final_url = str(resp.url)
+                    ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    cd = resp.headers.get("content-disposition") or ""
+                    cl = resp.headers.get("content-length") or ""
+                    if cl.isdigit() and int(cl) > _MAX_DOWNLOAD_BYTES:
+                        max_mb = _MAX_DOWNLOAD_BYTES // (1024 * 1024)
+                        raise MediaIngestError(
+                            f"Google Drive file is {int(cl) // (1024 * 1024)} MB, exceeding the {max_mb} MB server limit."
+                        )
 
-                if resp.status_code in (401, 403) or "accounts.google.com" in final_url.lower():
-                    raise _GDriveRestrictedError(
-                        "This Google Drive file appears restricted/private. Set sharing to 'Anyone with the link', or save the video and use Upload MP4."
-                    )
-                if resp.status_code >= 400:
-                    raise MediaIngestError(f"Google Drive download failed (HTTP {resp.status_code}).")
-
-                if ct == "text/html":
-                    body_bytes = bytearray()
-                    for chunk in resp.iter_bytes(chunk_size=32768):
-                        body_bytes.extend(chunk)
-                        if len(body_bytes) >= 262144:
-                            break
-                    html_body = body_bytes.decode("utf-8", errors="ignore")
-                    if _is_gdrive_restricted_response(final_url, resp.status_code, html_body):
+                    if resp.status_code in (401, 403) or "accounts.google.com" in final_url.lower():
                         raise _GDriveRestrictedError(
                             "This Google Drive file appears restricted/private. Set sharing to 'Anyone with the link', or save the video and use Upload MP4."
                         )
-                    if attempt == 0:
-                        confirm_url = _parse_gdrive_confirm_form(html_body, final_url)
-                        if confirm_url:
-                            target_url = confirm_url
-                            continue
-                    raise MediaIngestError(
-                        "Google Drive returned a web page instead of a video stream. Ensure sharing is set to 'Anyone with the link'."
-                    )
+                    if resp.status_code >= 400:
+                        raise MediaIngestError(f"Google Drive download failed (HTTP {resp.status_code}).")
 
-                inferred_name = display_name.strip() or _extract_filename_from_cd(cd) or f"gdrive_{file_id[:8]}.mp4"
-                safe_name = _safe_filename(inferred_name)
-                dest = dest_dir / f"{source_id}_{safe_name}"
-                total = 0
-                try:
-                    with dest.open("wb") as out:
-                        for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                            if not chunk:
+                    if ct == "text/html":
+                        body_bytes = bytearray()
+                        for chunk in resp.iter_bytes(chunk_size=32768):
+                            body_bytes.extend(chunk)
+                            if len(body_bytes) >= 262144:
+                                break
+                        html_body = body_bytes.decode("utf-8", errors="ignore")
+                        if _is_gdrive_restricted_response(final_url, resp.status_code, html_body):
+                            raise _GDriveRestrictedError(
+                                "This Google Drive file appears restricted/private. Set sharing to 'Anyone with the link', or save the video and use Upload MP4."
+                            )
+                        if attempt == 0:
+                            confirm_url = _parse_gdrive_confirm_form(html_body, final_url)
+                            if confirm_url:
+                                target_url = confirm_url
                                 continue
-                            total += len(chunk)
-                            if total > _MAX_DOWNLOAD_BYTES:
-                                max_mb = _MAX_DOWNLOAD_BYTES // (1024 * 1024)
-                                raise MediaIngestError(
-                                    f"Google Drive download exceeded the {max_mb} MB server limit."
-                                )
-                            out.write(chunk)
-                except Exception:
-                    dest.unlink(missing_ok=True)
-                    raise
-                return dest, safe_name
+                        raise MediaIngestError(
+                            "Google Drive returned a web page instead of a video stream. Ensure sharing is set to 'Anyone with the link'."
+                        )
+
+                    inferred_name = display_name.strip() or _extract_filename_from_cd(cd) or f"gdrive_{file_id[:8]}.mp4"
+                    safe_name = _safe_filename(inferred_name)
+                    dest = dest_dir / f"{source_id}_{safe_name}"
+                    total = 0
+                    try:
+                        with dest.open("wb") as out:
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > _MAX_DOWNLOAD_BYTES:
+                                    max_mb = _MAX_DOWNLOAD_BYTES // (1024 * 1024)
+                                    raise MediaIngestError(
+                                        f"Google Drive download exceeded the {max_mb} MB server limit."
+                                    )
+                                out.write(chunk)
+                    except Exception:
+                        dest.unlink(missing_ok=True)
+                        raise
+                    return dest, safe_name
+    except MediaIngestError:
+        raise
+    except (httpx.HTTPError, OSError) as exc:
+        raise MediaIngestError(f"Google Drive download failed: {exc}") from exc
     raise MediaIngestError("Google Drive download failed after confirmation retry.")
 
 
 def download_gdrive_file(file_id_or_url: str, campaign_id: str | None, display_name: str = "") -> dict[str, Any]:
-    _, file_id = extract_gdrive_id(file_id_or_url)
+    kind, file_id = extract_gdrive_id(file_id_or_url)
+    if kind == "folder":
+        raise MediaIngestError(
+            "This is a Google Drive folder link. Paste it in 'Reference Link' or 'Google Drive -> Browse Drive' to pick a video inside it."
+        )
+    resource_key = _extract_gdrive_resource_key(file_id_or_url)
     SOURCES_DIR.mkdir(parents=True, exist_ok=True)
     source_id = str(uuid.uuid4())[:12]
 
     dest: Path | None = None
     safe_name = ""
     try:
-        dest, safe_name = _stream_gdrive_download_http(file_id, SOURCES_DIR, source_id, display_name)
+        dest, safe_name = _stream_gdrive_download_http(
+            file_id,
+            SOURCES_DIR,
+            source_id,
+            display_name,
+            resource_key=resource_key,
+        )
     except _GDriveRestrictedError as exc:
         if not _has_gdrive_cli():
             raise MediaIngestError(str(exc)) from exc
-        if not display_name:
-            info_res = subprocess.run([GDRIVE_BIN, "readonly", "info", file_id, "--json"], capture_output=True, text=True, timeout=20)
-            if info_res.returncode == 0:
-                try:
-                    info = json.loads(info_res.stdout)
-                    display_name = str(info.get("name") or "")
-                except Exception:
-                    pass
-        safe_name = _safe_filename(display_name or f"gdrive_{file_id}.mp4")
-        dest = SOURCES_DIR / f"{source_id}_{safe_name}"
-        cmd = [GDRIVE_BIN, "readonly", "download", file_id, "--out", str(dest)]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if res.returncode != 0 or not dest.exists():
-            dest.unlink(missing_ok=True)
-            raise MediaIngestError(f"gdrive readonly download failed: {res.stderr.strip() or res.stdout.strip()}") from exc
+        try:
+            if not display_name:
+                info_res = subprocess.run([GDRIVE_BIN, "readonly", "info", file_id, "--json"], capture_output=True, text=True, timeout=20)
+                if info_res.returncode == 0:
+                    try:
+                        info = json.loads(info_res.stdout)
+                        display_name = str(info.get("name") or "")
+                    except Exception:
+                        pass
+            safe_name = _safe_filename(display_name or f"gdrive_{file_id}.mp4")
+            dest = SOURCES_DIR / f"{source_id}_{safe_name}"
+            cmd = [GDRIVE_BIN, "readonly", "download", file_id, "--out", str(dest)]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if res.returncode != 0 or not dest.exists():
+                dest.unlink(missing_ok=True)
+                raise MediaIngestError(f"gdrive readonly download failed: {res.stderr.strip() or res.stdout.strip()}") from exc
+        except MediaIngestError:
+            raise
+        except (OSError, subprocess.SubprocessError) as cli_exc:
+            if dest:
+                dest.unlink(missing_ok=True)
+            raise MediaIngestError(f"Google Drive download failed: {cli_exc}") from cli_exc
 
     try:
         meta = probe_media(dest)
@@ -600,14 +696,15 @@ def _is_direct_media_url(url: str) -> bool:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     path = (parsed.path or "").lower()
+    if host.endswith("dropbox.com"):
+        if not _is_dropbox_file_url(url):
+            return False
+        qs = parse_qs(parsed.query)
+        return qs.get("dl") == ["1"]
     if path.endswith((".mp4", ".mov", ".webm", ".m4v")):
         return True
     if any(h in host for h in ("cdn.contentrewards.com", "crusercontent.com")) or host.endswith(".r2.dev"):
         return True
-    if host.endswith("dropbox.com") and ("/s/" in path or "/scl/fi/" in path):
-        qs = parse_qs(parsed.query)
-        if qs.get("dl") == ["1"]:
-            return True
     return False
 
 
@@ -633,6 +730,26 @@ def _download_direct_media(
         ) as client:
             with client.stream("GET", clean_url, headers={"User-Agent": BROWSER_UA}) as resp:
                 resp.raise_for_status()
+                ct = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if ct in ("text/html", "application/xhtml+xml", "text/plain", "application/json"):
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(chunk_size=16384):
+                        buf.extend(chunk)
+                        if len(buf) >= 65536:
+                            break
+                    snippet = buf.decode("utf-8", errors="ignore")
+                    title_m = re.search(r"<title>(.*?)</title>", snippet, re.I | re.S)
+                    page_title = html.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else ""
+                    detail = f" ({page_title[:80]})" if page_title else ""
+                    raise _HtmlInsteadOfMediaError(
+                        f"Link returned a web page instead of a video stream{detail}."
+                    )
+                if ct.startswith("image/") or ct in ("application/pdf", "application/zip", "application/x-zip-compressed"):
+                    kind_label = "an image" if ct.startswith("image/") else ("a PDF" if ct == "application/pdf" else "a ZIP archive")
+                    raise MediaIngestError(
+                        f"This link points to {kind_label} ({ct}), not a single video file. Open it and share an individual MP4/MOV/WEBM video link."
+                    )
+
                 cl = resp.headers.get("content-length") or ""
                 if cl.isdigit() and int(cl) > _MAX_DOWNLOAD_BYTES:
                     max_mb = _MAX_DOWNLOAD_BYTES // (1024 * 1024)
@@ -645,10 +762,18 @@ def _download_direct_media(
                     ext = cd_ext
                     raw_dest = SOURCES_DIR / f"{source_id}_direct_raw{ext}"
                 total = 0
+                checked_head = False
                 with raw_dest.open("wb") as out:
                     for chunk in resp.iter_bytes(chunk_size=1024 * 256):
                         if not chunk:
                             continue
+                        if not checked_head:
+                            checked_head = True
+                            head = chunk.lstrip()[:32].lower()
+                            if head.startswith((b"<!doctype", b"<html", b"<?xml")):
+                                raise _HtmlInsteadOfMediaError(
+                                    "Link returned an HTML web page instead of a video stream."
+                                )
                         total += len(chunk)
                         if total > _MAX_DOWNLOAD_BYTES:
                             max_mb = _MAX_DOWNLOAD_BYTES // (1024 * 1024)
@@ -685,17 +810,77 @@ def _download_direct_media(
             "128k",
             str(final_dest),
         ]
-        res = subprocess.run(trim_cmd, capture_output=True, text=True, timeout=180)
+        try:
+            res = subprocess.run(trim_cmd, capture_output=True, text=True, timeout=180)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raw_dest.unlink(missing_ok=True)
+            final_dest.unlink(missing_ok=True)
+            raise MediaIngestError(f"Failed trimming downloaded video slice: {exc}") from exc
         raw_dest.unlink(missing_ok=True)
         if res.returncode != 0 or not final_dest.exists():
             final_dest.unlink(missing_ok=True)
             raise MediaIngestError(f"Failed trimming downloaded video slice: {res.stderr[-300:]}")
         return final_dest
 
-    if raw_dest.suffix.lower() != ".mp4":
-        raw_dest.rename(final_dest)
-        return final_dest
     return raw_dest
+
+
+def _strip_dropbox_dl_flag(url: str) -> str:
+    parsed = urlparse((url or "").strip())
+    if not (parsed.hostname or "").lower().endswith("dropbox.com"):
+        return url
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    qs["dl"] = ["0"]
+    return urlunparse(parsed._replace(query=urlencode(qs, doseq=True)))
+
+
+def _run_ytdlp_download(target_url: str, source_id: str, start_sec: float | None, end_sec: float | None) -> Path:
+    out_tpl = str(SOURCES_DIR / f"{source_id}_%(title).50s.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--js-runtimes",
+        "node",
+        "-f",
+        "480p/720p60/720p/bestvideo[height<=1280][ext=mp4]+bestaudio[ext=m4a]/best[vcodec!=none][height<=1280][ext=mp4]/best[vcodec!=none][ext=mp4]/best[vcodec!=none]",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        out_tpl,
+    ]
+    if start_sec is not None and end_sec is not None and end_sec > start_sec:
+        cmd.extend(["--download-sections", f"*{_format_yt_timestamp(start_sec)}-{_format_yt_timestamp(end_sec)}"])
+    cmd.append(target_url)
+
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise MediaIngestError(f"Video download failed: {exc}") from exc
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        low_url = target_url.lower()
+        low_err = err.lower()
+        if ("youtube.com" in low_url or "youtu.be" in low_url) and any(
+            tok in low_err for tok in ["403", "not a bot", "sign in", "forbidden", "cookies"]
+        ):
+            raise MediaIngestError(
+                "YouTube blocks direct video stream downloads from cloud server IPs (HTTP 403). "
+                "To clip this video: open the YouTube link, save the MP4 locally and use 'Upload MP4', "
+                "OR paste the campaign's Google Drive / Dropbox / TikTok reference link."
+            )
+        if any(tok in low_err for tok in ["not a bot", "sign in to confirm", "cookies", "login required"]):
+            raise MediaIngestError(
+                "Video host blocked unauthenticated download for this link. "
+                "Please paste the campaign's Google Drive folder/file or upload an MP4 directly instead."
+            )
+        raise MediaIngestError(f"Video download failed: {err[:400]}")
+
+    matches = sorted(SOURCES_DIR.glob(f"{source_id}_*"))
+    if not matches:
+        raise MediaIngestError("Download completed but output video file was not found.")
+    return matches[0]
 
 
 def ingest_video_url(
@@ -704,67 +889,48 @@ def ingest_video_url(
     start_sec: float | None = None,
     end_sec: float | None = None,
 ) -> dict[str, Any]:
-    clean_url = _validate_public_url(url)
-    clean_url = _normalize_dropbox_url(clean_url)
+    original_url = _validate_public_url(url)
+    if _is_dropbox_folder_url(original_url):
+        raise MediaIngestError(
+            "This is a Dropbox folder link. Open the folder in Dropbox, tap a specific video, copy its share link, and paste it here."
+        )
+    clean_url = _normalize_dropbox_url(original_url)
 
     if "drive.google.com" in clean_url.lower():
-        kind, gid = extract_gdrive_id(clean_url)
+        kind, _ = extract_gdrive_id(clean_url)
         if kind == "file":
-            return download_gdrive_file(gid, campaign_id)
+            return download_gdrive_file(clean_url, campaign_id)
         if kind == "unknown":
             listed = list_gdrive_folder(clean_url)
             if listed.get("kind") == "file":
-                return download_gdrive_file(gid, campaign_id, display_name=str(listed.get("title") or ""))
+                return download_gdrive_file(clean_url, campaign_id, display_name=str(listed.get("title") or ""))
         raise MediaIngestError("This is a Google Drive folder link — paste it in 'Reference Link' or 'Google Drive' to browse videos inside it.")
 
     SOURCES_DIR.mkdir(parents=True, exist_ok=True)
     source_id = str(uuid.uuid4())[:12]
 
     if _is_direct_media_url(clean_url):
-        dest = _download_direct_media(clean_url, source_id, start_sec, end_sec)
+        try:
+            dest = _download_direct_media(clean_url, source_id, start_sec, end_sec)
+        except _HtmlInsteadOfMediaError as html_exc:
+            is_dropbox = (urlparse(clean_url).hostname or "").lower().endswith("dropbox.com")
+            fallback_url = _strip_dropbox_dl_flag(original_url) if is_dropbox else original_url
+            try:
+                dest = _run_ytdlp_download(fallback_url, source_id, start_sec, end_sec)
+            except MediaIngestError as yt_exc:
+                if is_dropbox:
+                    yt_low = str(yt_exc).lower()
+                    if "password" in yt_low:
+                        raise MediaIngestError(
+                            "This Dropbox link is password-protected. Save the MP4 locally and use 'Upload MP4'."
+                        ) from yt_exc
+                    raise MediaIngestError(
+                        f"Dropbox did not serve a downloadable video for this link ({html_exc}). "
+                        "It may be expired, invalid, private, or have downloads disabled — open it in your browser to verify, or save the MP4 and use 'Upload MP4'."
+                    ) from yt_exc
+                raise MediaIngestError(f"{html_exc} Fallback extractor also failed: {yt_exc}") from yt_exc
     else:
-        out_tpl = str(SOURCES_DIR / f"{source_id}_%(title).50s.%(ext)s")
-        cmd = [
-            "yt-dlp",
-            "--no-playlist",
-            "--no-warnings",
-            "--js-runtimes",
-            "node",
-            "-f",
-            "480p/720p60/720p/bestvideo[height<=1280][ext=mp4]+bestaudio[ext=m4a]/best[vcodec!=none][height<=1280][ext=mp4]/best[vcodec!=none][ext=mp4]/best[vcodec!=none]",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            out_tpl,
-        ]
-        if start_sec is not None and end_sec is not None and end_sec > start_sec:
-            cmd.extend(["--download-sections", f"*{_format_yt_timestamp(start_sec)}-{_format_yt_timestamp(end_sec)}"])
-        cmd.append(clean_url)
-
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if res.returncode != 0:
-            err = (res.stderr or res.stdout or "").strip()
-            low_url = clean_url.lower()
-            low_err = err.lower()
-            if ("youtube.com" in low_url or "youtu.be" in low_url) and any(
-                tok in low_err for tok in ["403", "not a bot", "sign in", "forbidden", "cookies"]
-            ):
-                raise MediaIngestError(
-                    "YouTube blocks direct video stream downloads from cloud server IPs (HTTP 403). "
-                    "To clip this video: open the YouTube link, save the MP4 locally and use 'Upload MP4', "
-                    "OR paste the campaign's Google Drive / Dropbox / TikTok reference link."
-                )
-            if any(tok in low_err for tok in ["not a bot", "sign in to confirm", "cookies", "login required"]):
-                raise MediaIngestError(
-                    "Video host blocked unauthenticated download for this link. "
-                    "Please paste the campaign's Google Drive folder/file or upload an MP4 directly instead."
-                )
-            raise MediaIngestError(f"Video download failed: {err[:400]}")
-
-        matches = sorted(SOURCES_DIR.glob(f"{source_id}_*"))
-        if not matches:
-            raise MediaIngestError("Download completed but output video file was not found.")
-        dest = matches[0]
+        dest = _run_ytdlp_download(clean_url, source_id, start_sec, end_sec)
 
     try:
         meta = probe_media(dest)

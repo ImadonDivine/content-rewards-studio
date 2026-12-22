@@ -3,6 +3,8 @@ services:
     name: content-rewards-studio
     runtime: docker
     plan: free
+    branch: main
+    autoDeploy: true
     healthCheckPath: /healthz
     envVars:
       - key: DATA_DIR

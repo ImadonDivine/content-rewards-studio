@@ -1,8 +1,8 @@
-const CACHE_NAME = "cr-studio-v2";
+const CACHE_NAME = "cr-studio-v3";
 const PRECACHE_URLS = [
   "/",
-  "/static/index.css",
-  "/static/app.js",
+  "/static/index.css?v=20261222r2",
+  "/static/app.js?v=20261222r2",
   "/manifest.webmanifest",
   "/static/icons/icon-192.png",
 ];
@@ -37,7 +37,7 @@ self.addEventListener("fetch", (event) => {
 
   if (req.mode === "navigate" || url.pathname === "/" || url.pathname.startsWith("/static/") || url.pathname === "/manifest.webmanifest") {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: "no-cache" })
         .then((res) => {
           if (res && res.status === 200) {
             const copy = res.clone();

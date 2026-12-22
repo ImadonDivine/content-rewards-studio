@@ -15,6 +15,8 @@ from .ingestor import (
     BROWSER_UA,
     RAW_ID_RE,
     MediaIngestError,
+    _is_dropbox_file_url,
+    _is_dropbox_folder_url,
     _normalize_dropbox_url,
     _validate_public_url,
     download_gdrive_file,
@@ -1077,9 +1079,15 @@ async def resolve_reference_link(
                 warnings.append("Google Doc was readable but contained no video links (or requires sign-in).")
             continue
 
-        # 3. Dropbox single-file or direct video URL
+        # 3. Dropbox folder warning or single-file / direct video URL
+        if _is_dropbox_folder_url(clean_url):
+            warnings.append(
+                "Dropbox folder links can't be listed automatically — open the folder in Dropbox, copy the share link for a single video file, and paste it here."
+            )
+            continue
+
         db_norm = _normalize_dropbox_url(clean_url)
-        is_dropbox_file = host.endswith("dropbox.com") and ("/s/" in parsed.path or "/scl/fi/" in parsed.path)
+        is_dropbox_file = _is_dropbox_file_url(clean_url)
         if is_dropbox_file or (
             parsed.path.lower().endswith((".mp4", ".mov", ".webm", ".m4v"))
             or "cdn.contentrewards.com" in host
@@ -1310,9 +1318,10 @@ async def resolve_reference_link(
         sole = cloud_importable[0]
         try:
             if sole.get("source_kind") == "gdrive_file" and sole.get("gdrive_file_id"):
+                gdrive_ref = str(sole.get("url") or sole["gdrive_file_id"])
                 imported_source = await asyncio.to_thread(
                     download_gdrive_file,
-                    str(sole["gdrive_file_id"]),
+                    gdrive_ref,
                     campaign_id,
                     str(sole.get("title") or ""),
                 )
